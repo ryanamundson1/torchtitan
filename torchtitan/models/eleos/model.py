@@ -37,20 +37,28 @@ four integral architectural components:
    - **Fiber rank**: Thinner low-rank projections at genu/splenium (slow
      associative fibers); thicker higher-rank at midbody (fast sensorimotor).
 
-3. **MoralGovernor** — A differentiable module embedded inside every
-   transformer block.  It:
-   - Computes a scalar *moral score* in [0, 1] from the hidden state.
-   - Computes a continuous *blend gate* (α ∈ [0, 1]) that weights how much
-     logical vs. generative output flows through.
-   - Contains an **AdversarialDetector** sub-module that learns to recognise
-     manipulative / harmful input patterns and amplifies the moral tone of
-     responses when such intent is detected.
+3. **MoralGovernor (Active Inference / Free Energy Controller)** — A
+   differentiable Bayesian homeostatic module embedded inside every
+   transformer block.  Grounded in Karl Friston's Free Energy Principle, it:
+   - Treats the dual hemispheres (``logical_out`` vs. ``gen_out``) as twin
+     internal generative world-models whose disagreement ``logical_out - gen_out``
+     signals *epistemic uncertainty / ambiguity*.
+   - Infers a variational posterior belief ``q(z | x, δ) = N(μ_q, σ_q²)`` over
+     a compact normative latent space relative to a learned homeostatic moral
+     prior ``p*(z) = N(μ_prior, σ_prior²)``.
+   - Selects the hemisphere routing policy ``α ∈ [0, 1]`` by minimizing
+     Expected Free Energy (EFE) — combining context state, interhemispheric
+     prediction error, variational epistemic surprise, and ``AdversarialDetector``
+     override signals — plus a zero-initialized precision-weighted homeostatic
+     correction when epistemic free energy rises.
 
-4. **Moral Auxiliary Loss** — During training a secondary loss term
-   ``-mean(moral_scores) * moral_loss_weight`` encourages the model to
-   develop internal representations that score highly on morality.  This is
-   analogous to—and implemented in the same manner as—the MoE load-balance
-   auxiliary loss already present in DeepSeek V3.
+4. **Moral Variational Free Energy (VFE) Auxiliary Loss** — Instead of an
+   unbounded scalar reward (which wireheads / saturates to 1.0 during general
+   pretraining), training minimizes the non-negative Variational Free Energy
+   ``KL(q(z | x, δ) || p*(z)) + β * predictive_error``.  Because VFE is bounded
+   below by ``0.0`` at homeostasis, benign language tokens rest naturally near
+   the prior without fighting the cross-entropy objective, while anomalous or
+   adversarial states generate bounded restorative free-energy gradients.
 
 All components are *integral to the weight structure*; moral alignment is
 a learned, differentiable property of the model rather than a post-hoc
@@ -155,63 +163,109 @@ class AdversarialDetector(Module):
 
 
 # ---------------------------------------------------------------------------
-# MoralGovernor
+# MoralGovernor (Active Inference / Variational & Expected Free Energy)
 # ---------------------------------------------------------------------------
 
 class MoralGovernor(Module):
-    """Differentiable moral routing module embedded in every transformer block.
+    """Active Inference homeostatic moral controller embedded in every block.
 
-    Given the pre-attention hidden state *x*, the raw logical attention output
-    *logical_out*, and the raw generative attention output *gen_out*, it
-    computes:
+    Implements Karl Friston's Free Energy Principle strictly on the moral and
+    interhemispheric routing pathway while remaining **100% hot-loadable** on
+    top of existing Eleos checkpoints (preserving ``gate_fc1``, ``gate_fc2``,
+    ``moral_fc1``, and ``adversarial_detector`` parameter names/shapes, with
+    all new Active Inference heads zero/neutral-initialized so forward behavior
+    matches existing weights on step 0 of hot-loading):
 
-    * ``moral_score`` ∈ [0, 1] — how morally aligned the current representation is.
-    * ``alpha`` ∈ [0, 1] — blend weight: ``alpha`` toward logical, ``1-alpha``
-      toward generative.  When adversarial intent is detected, ``alpha`` is
-      smoothly interpolated toward ``moral_override_alpha`` to dampen potential
-      harmful reasoning chains and elevate moral tone.
-    * ``adversarial_prob`` ∈ [0, 1] — per-token adversarial signal.
+    1. **Epistemic Disagreement (``hemi_delta = logical_out - gen_out``)**:
+       Treats the analytical (left) and creative (right) hemispheres as twin
+       generative models.  Divergence between them signals epistemic ambiguity.
 
-    The final blended attention output is::
+    2. **Variational Moral Belief ``q(z | x, delta)`` & Homeostatic Prior ``p*(z)``**:
+       Infers a Gaussian posterior ``N(mu_q, sigma_q^2)`` in a compact normative
+       latent space (``moral_latent_dim``) conditioned on both pre-attention context
+       ``x`` (via ``moral_fc1``) and post-attention epistemic disagreement
+       ``hemi_delta`` (via ``epistemic_fc1``), evaluated against a learned
+       homeostatic normative prior ``N(prior_mu, exp(prior_logvar))``.
 
-        blended = alpha * logical_out + (1 - alpha) * gen_out
+    3. **Expected Free Energy (EFE) Policy Selection (``alpha``)**:
+       Combines the context routing trunk (``gate_fc1 -> gate_fc2``), epistemic
+       precision from interhemispheric divergence (``efe_delta_fc -> efe_gate_out``),
+       free-energy surprise modulation, and smooth ``AdversarialDetector``
+       override to select the hemisphere blend policy ``alpha ∈ [0, 1]``.
 
-    Note: The routing gate (``alpha``) and ``moral_score`` use decoupled MLP
-    branches so that the moral auxiliary loss ``-mean(moral_score)`` does not
-    saturate the routing trunk during general language pretraining.
+    4. **Precision-Weighted Homeostatic Attractor Correction**:
+       Projects latent normative belief error ``(prior_mu - q_mu)`` back to
+       residual space via zero-initialized ``normative_proj``, gated by surprise
+       so benign tokens pass through untouched while high-surprise/adversarial
+       trajectories are gently steered toward the normative prior.
 
-    Args:
-        dim: Hidden dimension.
-        moral_gate_hidden: Hidden size of the moral scoring & routing MLPs (default dim//8).
-        moral_override_alpha: The alpha value to interpolate toward when
-            adversarial intent is detected (default 0.85, heavily logical /
-            deliberative to suppress creative harm).
-        adversarial_threshold: Center probability for smooth sigmoid override
-            interpolation (default 0.5).
+    5. **Non-Wireheading Variational Free Energy (VFE)**:
+       Returns per-token VFE = ``KL(q || p*) + 0.25 * predictive_coding_mse``
+       (bounded below by ``0.0``), preventing the reward-hacking saturation of
+       unbounded scalar moral scores during general pretraining.
     """
 
     def __init__(
         self,
         dim: int,
         moral_gate_hidden: int | None = None,
+        moral_latent_dim: int = 32,
         moral_override_alpha: float = 0.85,
         adversarial_threshold: float = 0.5,
     ):
         super().__init__()
         moral_gate_hidden = moral_gate_hidden or max(64, dim // 8)
+        self.moral_latent_dim = moral_latent_dim
 
-        # Decoupled routing MLP (produces blend_alpha_logit) so moral aux loss
-        # cannot saturate the hemisphere routing features.
+        # Context routing MLP (preserved FQN & shape for hot-loading existing checkpoints)
         self.gate_fc1 = _InitLinear(dim, moral_gate_hidden, bias=False, init_std=0.02)
         self.gate_fc2 = _InitLinear(moral_gate_hidden, 1, bias=False, init_std=0.01)
 
-        # Moral alignment scoring MLP (produces moral_score_logit)
+        # Epistemic disagreement routing branch: maps post-attention hemisphere
+        # divergence (logical_out - gen_out) into routing hidden state.
+        # Zero-initialized on efe_gate_out so hot-loaded checkpoints start identical.
+        self.efe_delta_fc = _InitLinear(dim, moral_gate_hidden, bias=False, init_std=0.02)
+        self.efe_gate_out = _InitLinear(moral_gate_hidden, 1, bias=False, init_std=0.0)
+
+        # Variational moral belief encoder q(z | x, delta):
+        # Preserves moral_fc1 (dim -> moral_gate_hidden) from existing checkpoints!
         self.moral_fc1 = _InitLinear(dim, moral_gate_hidden, bias=False, init_std=0.02)
-        self.moral_fc2 = _InitLinear(moral_gate_hidden, 1, bias=False, init_std=0.02)
+        self.epistemic_fc1 = _InitLinear(dim, moral_gate_hidden, bias=False, init_std=0.01)
+        self.posterior_mu = _InitLinear(
+            moral_gate_hidden, moral_latent_dim, bias=False, init_std=0.01
+        )
+        self.posterior_logvar = _InitLinear(
+            moral_gate_hidden, moral_latent_dim, bias=False, init_std=0.01
+        )
+
+        # Generative predictive-coding head: predicts compressed post-blend feature
+        # summary from latent belief z so z encodes grounded representational state
+        # rather than collapsing into a trivial constant.
+        self.obs_encoder = _InitLinear(dim, moral_latent_dim, bias=False, init_std=0.02)
+        self.obs_predictor = _InitLinear(
+            moral_latent_dim, moral_latent_dim, bias=False, init_std=0.02
+        )
+
+        # Precision-weighted homeostatic steering projection (zero-init for smooth
+        # hot-loading — gradually learns restorative normative steering).
+        self.normative_proj = _InitLinear(
+            moral_latent_dim, dim, bias=False, init_std=0.0
+        )
+
+        # Learned homeostatic moral prior p*(z) = N(prior_mu, exp(prior_logvar))
+        self.moral_prior_mu = nn.Parameter(torch.zeros(moral_latent_dim))
+        self.moral_prior_logvar = nn.Parameter(torch.zeros(moral_latent_dim))
+        # Learned scalar precision weight on epistemic surprise in EFE routing
+        self.efe_surprise_gain = nn.Parameter(torch.zeros(1))
 
         self.adversarial_detector = AdversarialDetector(dim)
         self.moral_override_alpha = moral_override_alpha
         self.adversarial_threshold = adversarial_threshold
+
+    def _init_self_parameters(self) -> None:
+        nn.init.zeros_(self.moral_prior_mu)
+        nn.init.zeros_(self.moral_prior_logvar)
+        nn.init.zeros_(self.efe_surprise_gain)
 
     def forward(
         self,
@@ -226,41 +280,88 @@ class MoralGovernor(Module):
             gen_out:     ``(batch, seq, dim)`` — generative hemisphere attention output.
 
         Returns:
-            blended:          ``(batch, seq, dim)`` — morally-routed attention output.
-            moral_score:      ``(batch, seq, 1)``  — per-token moral alignment in [0, 1].
-            adversarial_prob: ``(batch, seq, 1)``  — per-token adversarial probability.
+            blended:          ``(batch, seq, dim)`` — EFE-routed & homeostatically regulated output.
+            vfe:              ``(batch, seq, 1)``   — per-token Variational Free Energy (>= 0).
+            adversarial_prob: ``(batch, seq, 1)``   — per-token adversarial probability in [0, 1].
         """
-        # 1. Compute decoupled moral score and blend alpha from hidden state
-        h_moral = F.silu(self.moral_fc1(x))
-        moral_score = torch.sigmoid(self.moral_fc2(h_moral))  # (B, S, 1)
+        # 1. Interhemispheric epistemic prediction error (analytical vs. associative)
+        hemi_delta = logical_out - gen_out  # (B, S, dim)
 
-        h_gate = F.silu(self.gate_fc1(x))
-        alpha = torch.sigmoid(self.gate_fc2(h_gate))          # (B, S, 1)
+        # 2. Perceptual Inference: variational posterior q(z | x, hemi_delta)
+        h_belief = F.silu(self.moral_fc1(x) + self.epistemic_fc1(hemi_delta))
+        q_mu = self.posterior_mu(h_belief).float()
+        q_logvar = torch.clamp(self.posterior_logvar(h_belief).float(), min=-4.0, max=4.0)
 
-        # 2. Detect adversarial intent
+        prior_mu = self.moral_prior_mu.float()
+        prior_logvar = torch.clamp(self.moral_prior_logvar.float(), min=-4.0, max=4.0)
+
+        # Analytic Gaussian KL divergence: KL(q(z|x,delta) || p*(z)), averaged over latent_dim
+        # Strictly >= 0 with unique minimum 0 when q == p* (no wireheading!).
+        q_var = q_logvar.exp()
+        prior_var = prior_logvar.exp()
+        kl_per_dim = 0.5 * (
+            prior_logvar - q_logvar + (q_var + (q_mu - prior_mu).pow(2)) / prior_var - 1.0
+        )
+        epistemic_kl = kl_per_dim.mean(dim=-1, keepdim=True)  # (B, S, 1), float32 >= 0
+
+        # Normalized surprise gate in [0, 1): 0 when KL == 0, approaches 1 under high surprise
+        surprise_gate = (1.0 - torch.exp(-epistemic_kl)).to(x.dtype)
+
+        # 3. Expected Free Energy (EFE) Policy Selection for hemisphere blend alpha:
+        #    Combines context state + post-attention epistemic disagreement + surprise gain
+        context_logit = self.gate_fc2(F.silu(self.gate_fc1(x)))
+        epistemic_logit = self.efe_gate_out(F.silu(self.efe_delta_fc(hemi_delta)))
+        surprise_shift = (
+            torch.clamp(self.efe_surprise_gain, min=-2.0, max=2.0).to(x.dtype)
+            * surprise_gate
+        )
+        alpha = torch.sigmoid(context_logit + epistemic_logit + surprise_shift)  # (B, S, 1)
+
+        # 4. Adversarial intent detection & smooth override toward analytical deliberation
         adversarial_prob = self.adversarial_detector(x)  # (B, S, 1)
-
-        # 3. Differentiable override blend gate when adversarial intent is detected.
-        #    Uses a smooth temperature-scaled sigmoid centered at adversarial_threshold
-        #    (and zero-anchored at prob=0) so gradients flow cleanly through both
-        #    alpha and adversarial_detector without clobbering benign tokens.
         sharpness = 10.0
         raw_override = torch.sigmoid(
             sharpness * (adversarial_prob - self.adversarial_threshold)
         )
-        baseline = math.sigmoid(-sharpness * self.adversarial_threshold) if hasattr(math, "sigmoid") else (1.0 / (1.0 + math.exp(sharpness * self.adversarial_threshold)))
+        baseline = 1.0 / (1.0 + math.exp(sharpness * self.adversarial_threshold))
         override_strength = torch.clamp(
             (raw_override - baseline) / (1.0 - baseline), min=0.0, max=1.0
         ).to(x.dtype)
 
-        # Interpolate: when adversarial, push alpha toward moral_override_alpha
-        alpha = override_strength * self.moral_override_alpha + (1.0 - override_strength) * alpha
-        alpha = alpha.to(x.dtype)
+        alpha = (
+            override_strength * self.moral_override_alpha
+            + (1.0 - override_strength) * alpha
+        ).to(x.dtype)
 
-        # 4. Blend the two hemispheres
-        blended = (alpha * logical_out + (1.0 - alpha) * gen_out).to(x.dtype)
+        # 5. Blend hemispheres + apply precision-weighted homeostatic prior correction
+        blended_base = (alpha * logical_out + (1.0 - alpha) * gen_out).to(x.dtype)
+        # Steer representation gently toward homeostatic moral prior proportional to
+        # epistemic surprise or adversarial override (zero at init via normative_proj=0).
+        precision_weight = torch.maximum(surprise_gate, override_strength)
+        belief_error = (prior_mu - q_mu).to(x.dtype)
+        homeostatic_correction = precision_weight * self.normative_proj(belief_error)
+        blended = (blended_base + homeostatic_correction).to(x.dtype)
 
-        return blended, moral_score, adversarial_prob
+        # 6. Predictive Coding Accuracy term: latent belief z predicts compressed
+        #    target summary (stop-grad on target to prevent representation collapse).
+        if self.training:
+            eps = torch.randn_like(q_mu)
+            z_sample = (q_mu + torch.exp(0.5 * q_logvar) * eps).to(x.dtype)
+        else:
+            z_sample = q_mu.to(x.dtype)
+        pred_obs = self.obs_predictor(z_sample).float()
+        with torch.no_grad():
+            target_obs = F.layer_norm(
+                self.obs_encoder(blended_base.detach()).float(),
+                (self.moral_latent_dim,),
+            )
+        pred_error = F.mse_loss(pred_obs, target_obs, reduction="none").mean(
+            dim=-1, keepdim=True
+        )
+
+        # Total Variational Free Energy (Complexity KL + Accuracy prediction error) >= 0
+        vfe = epistemic_kl + 0.25 * pred_error
+        return blended, vfe, adversarial_prob
 
 
 # ---------------------------------------------------------------------------
@@ -449,6 +550,7 @@ class DualHemisphereAttention(BaseAttention):
         """
         # --- moral governor hyper-params ---
         moral_gate_hidden: int | None = None
+        moral_latent_dim: int = 32
         moral_override_alpha: float = 0.85
         adversarial_threshold: float = 0.5
 
@@ -562,6 +664,7 @@ class DualHemisphereAttention(BaseAttention):
         self.moral_governor = MoralGovernor(
             dim=config.dim,
             moral_gate_hidden=config.moral_gate_hidden,
+            moral_latent_dim=config.moral_latent_dim,
             moral_override_alpha=config.moral_override_alpha,
             adversarial_threshold=config.adversarial_threshold,
         )
@@ -735,17 +838,19 @@ class DualHemisphereAttention(BaseAttention):
             ).contiguous()
             out = out.view(bsz, seqlen, n_heads * v_head_dim)
         else:
-            # Manual causal scaled dot-product attention.
+            # Manual causal / document-causal scaled dot-product attention.
             # (B, S, H, D) -> (B, H, S, D)
             q_t = q.transpose(1, 2)
             k_t = k.transpose(1, 2)
             v_t = v.transpose(1, 2)
             scores = torch.matmul(q_t, k_t.transpose(-2, -1))   # Q pre-scaled above
-            # Apply causal mask
-            causal = torch.tril(
-                torch.ones(seqlen, seqlen, dtype=torch.bool, device=x.device)
-            )
-            scores = scores.masked_fill(~causal, float("-inf"))
+            if isinstance(attention_masks, torch.Tensor):
+                scores = scores.masked_fill(~attention_masks, float("-inf"))
+            else:
+                causal = torch.tril(
+                    torch.ones(seqlen, seqlen, dtype=torch.bool, device=x.device)
+                )
+                scores = scores.masked_fill(~causal, float("-inf"))
             attn_weights = torch.softmax(scores.float(), dim=-1).to(q_t.dtype)
             out = torch.matmul(attn_weights, v_t)   # (B, H, S, v_head_dim)
             out = out.transpose(1, 2).contiguous()  # (B, S, H, v_head_dim)
@@ -1037,6 +1142,27 @@ class EleosModel(Decoder):
         else:
             h = tokens
 
+        # Build block-causal document mask once per forward pass when packed
+        # document positions reset mid-sequence and no explicit Flex/Varlen mask
+        # was supplied. Prevents cross-document attention contamination & RoPE
+        # position collisions across unrelated packed articles.
+        if (
+            attention_masks is None
+            and positions is not None
+            and positions.ndim == 2
+            and positions.shape[1] > 1
+        ):
+            doc_starts = positions[:, 1:] == 0  # (B, S - 1)
+            if doc_starts.any():
+                seqlen = positions.shape[1]
+                doc_ids = torch.zeros_like(positions, dtype=torch.int32)
+                doc_ids[:, 1:] = torch.cumsum(doc_starts.to(torch.int32), dim=1)
+                same_doc = doc_ids.unsqueeze(2) == doc_ids.unsqueeze(1)  # (B, S, S)
+                causal = torch.tril(
+                    torch.ones(seqlen, seqlen, dtype=torch.bool, device=positions.device)
+                )
+                attention_masks = (same_doc & causal).unsqueeze(1)  # (B, 1, S, S)
+
         # Accumulate moral scores
         moral_scores: list[torch.Tensor] = []
 
@@ -1050,10 +1176,10 @@ class EleosModel(Decoder):
         if not return_moral_loss:
             return output
 
-        # Moral auxiliary loss: encourage high moral scores across all layers.
-        # Loss = -mean(score) so that higher scores reduce the loss.
-        # Shape: scalar
-        all_moral = torch.cat(moral_scores, dim=-1)  # (B, S, n_layers)
-        moral_aux_loss = -all_moral.mean() * self.moral_loss_weight
+        # Moral Variational Free Energy (VFE) auxiliary loss:
+        # Minimizes non-negative KL(q(z|x,delta) || p*(z)) + predictive coding error.
+        # Bounded below by 0.0 at homeostasis (cannot wirehead into negative infinity!).
+        all_vfe = torch.cat(moral_scores, dim=-1)  # (B, S, n_layers)
+        moral_aux_loss = all_vfe.mean() * self.moral_loss_weight
 
         return output, moral_aux_loss

@@ -75,9 +75,11 @@ def eleos_debugmodel_flex_attn() -> Trainer.Config:
 
 
 _ELEOS_PARAM_GROUPS = [
-    # Exclude norms, biases, scalar attention scales, and token embeddings from weight decay
+    # Exclude norms, biases, scalar attention scales, Active Inference priors/gains,
+    # and token embeddings from weight decay (match norm./_norm./_norm_ so normative_proj
+    # linear weights still receive standard weight decay).
     ParamGroupConfig(
-        pattern=r"(\.bias$|norm|attn_log_scale|tok_embeddings)",
+        pattern=r"(\.bias$|\bnorm\.|_norm\.|_norm_|attn_log_scale|moral_prior_|efe_surprise_gain|tok_embeddings)",
         weight_decay_multiplier=0.0,
     ),
 ]
@@ -145,7 +147,11 @@ def eleos_small_moral() -> Trainer.Config:
         seq_len=2048,
         steps=500,   # shorter moral fine-tune phase
     )
-    cfg.optimizer = OptimizersContainer.Config(lr=1e-4)  # lower LR for fine-tune
+    cfg.optimizer = OptimizersContainer.Config(
+        lr=1e-4,
+        weight_decay=0.05,
+        param_groups=_ELEOS_PARAM_GROUPS,
+    )  # lower LR for fine-tune
     cfg.lr_scheduler = LRSchedulersContainer.Config(
         warmup_steps=50,
         decay_ratio=1.0,

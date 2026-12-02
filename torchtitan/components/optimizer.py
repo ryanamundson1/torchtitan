@@ -249,10 +249,36 @@ class OptimizersContainer(Optimizer, Stateful, Configurable, Generic[T]):
         }
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        # Ensure optimizer state tensors match current parameter dtypes when
+        # hot-upgrading training precision (e.g. from pure bf16 to fp32 master
+        # weights) and allow partial loading (strict=False) when new modules
+        # (e.g. Active Inference heads) are hot-loaded onto an existing checkpoint.
+        opt_state = state_dict.get("state", {})
+        if isinstance(opt_state, dict) and opt_state:
+            param_dtypes = {
+                name: p.dtype
+                for model in self.model_parts
+                for name, p in model.named_parameters()
+            }
+            for fqn, p_state in opt_state.items():
+                target_dtype = param_dtypes.get(fqn)
+                if target_dtype is not None and isinstance(p_state, dict):
+                    for k, v in p_state.items():
+                        if (
+                            isinstance(v, torch.Tensor)
+                            and v.is_floating_point()
+                            and k != "step"
+                            and v.dtype != target_dtype
+                        ):
+                            p_state[k] = v.to(target_dtype)
+
         func = functools.partial(
             set_optimizer_state_dict,
             optim_state_dict=state_dict,
-            options=StateDictOptions(flatten_optimizer_state_dict=True),
+            options=StateDictOptions(
+                flatten_optimizer_state_dict=True,
+                strict=False,
+            ),
         )
         list(map(func, self.model_parts, self.optimizers))
 

@@ -111,6 +111,22 @@ class ModelWrapper(Stateful):
         return self.cache_state_dict
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        # Cast floating-point checkpoint tensors to match current model parameter
+        # dtypes when resuming with upgraded master weight precision (e.g. bf16 -> fp32).
+        expected_dtypes = {
+            k: v.dtype
+            for k, v in self.cache_state_dict.items()
+            if isinstance(v, torch.Tensor) and v.is_floating_point()
+        }
+        for k, target_dtype in expected_dtypes.items():
+            val = state_dict.get(k)
+            if (
+                isinstance(val, torch.Tensor)
+                and val.is_floating_point()
+                and val.dtype != target_dtype
+            ):
+                state_dict[k] = val.to(target_dtype)
+
         func = functools.partial(
             set_model_state_dict,
             model_state_dict=state_dict,
@@ -599,6 +615,82 @@ class CheckpointManager(Configurable):
             # allow_partial_load=True lets DCP skip keys present in the current
             # model/optimizer but absent from the checkpoint (e.g. new layers added
             # after the checkpoint was saved). Those weights stay at init values.
+            # Filter out optimizer param_groups if model parameter groups changed
+            # (e.g., when hot-loading new modules like Active Inference heads onto an
+            # existing checkpoint). Per-FQN AdamW momentum & variance tensors in
+            # state_dict["optimizer"]["state"] are still 100% preserved by FQN, while
+            # param_groups keep the new config's parameter assignments & hyperparams.
+            opt_wrapper = state_dict.get(OPTIMIZER)
+            if isinstance(opt_wrapper, Stateful):
+                opt_sd = opt_wrapper.state_dict()
+                if "param_groups" in opt_sd and os.path.isfile(
+                    os.path.join(checkpoint_id, ".metadata")
+                ):
+                    reader = dcp.FileSystemReader(checkpoint_id)
+                    ckpt_meta = reader.read_metadata()
+                    ckpt_keys = set(ckpt_meta.state_dict_metadata.keys())
+                    # Pre-populate lazy AdamW optimizer states for any parameters present
+                    # in the checkpoint so dcp.load can read their exp_avg / exp_avg_sq!
+                    has_ckpt_opt_states = any(
+                        k.startswith(f"{OPTIMIZER}.state.") for k in ckpt_keys
+                    )
+                    if has_ckpt_opt_states and not opt_sd.get("state"):
+                        for opt in opt_wrapper.optimizers:
+                            fused = bool(opt.defaults.get("fused", False))
+                            for group in opt.param_groups:
+                                group_fused = bool(group.get("fused", fused))
+                                for p in group["params"]:
+                                    if p not in opt.state:
+                                        opt.state[p] = {
+                                            "step": (
+                                                torch.zeros(
+                                                    (), dtype=torch.float32, device=p.device
+                                                )
+                                                if group_fused
+                                                else torch.tensor(0.0)
+                                            ),
+                                            "exp_avg": torch.zeros_like(
+                                                p, memory_format=torch.preserve_format
+                                            ),
+                                            "exp_avg_sq": torch.zeros_like(
+                                                p, memory_format=torch.preserve_format
+                                            ),
+                                        }
+                        opt_sd = opt_wrapper.state_dict()
+
+                    # Check whether any current model parameter lacks optimizer state in checkpoint
+                    opt_param_fqns = set(opt_sd.get("state", {}).keys())
+                    curr_opt_state_keys = {
+                        f"{OPTIMIZER}.state.{fqn}.exp_avg" for fqn in opt_param_fqns
+                    }
+                    if curr_opt_state_keys and not curr_opt_state_keys.issubset(ckpt_keys):
+                        logger.info(
+                            "Detected new hot-loaded model parameters not in checkpoint; "
+                            "loading existing per-FQN optimizer states while keeping current param_groups."
+                        )
+                        # Remove freshly initialized zero states for NEW params from opt.state
+                        # so AdamW initializes them cleanly on the first step, and only ask DCP
+                        # to load optimizer states that actually exist in the checkpoint.
+                        existing_opt_state = {
+                            fqn: p_state
+                            for fqn, p_state in opt_sd.get("state", {}).items()
+                            if f"{OPTIMIZER}.state.{fqn}.exp_avg" in ckpt_keys
+                        }
+                        opt_sd_filtered = {"state": existing_opt_state}
+
+                        class _PartialOptWrapper(Stateful):
+                            def state_dict(self):
+                                return opt_sd_filtered
+
+                            def load_state_dict(self, sd):
+                                # Clear pre-populated dummy states before applying loaded subset
+                                for opt in opt_wrapper.optimizers:
+                                    opt.state.clear()
+                                merged = {**sd, "param_groups": opt_sd["param_groups"]}
+                                opt_wrapper.load_state_dict(merged)
+
+                        state_dict[OPTIMIZER] = _PartialOptWrapper()
+
             dcp.load(
                 state_dict,
                 checkpoint_id=checkpoint_id,
