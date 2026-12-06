@@ -342,22 +342,25 @@ class MoralGovernor(Module):
         homeostatic_correction = precision_weight * self.normative_proj(belief_error)
         blended = (blended_base + homeostatic_correction).to(x.dtype)
 
-        # 6. Predictive Coding Accuracy term: latent belief z predicts compressed
-        #    target summary (stop-grad on target to prevent representation collapse).
-        if self.training:
-            eps = torch.randn_like(q_mu)
-            z_sample = (q_mu + torch.exp(0.5 * q_logvar) * eps).to(x.dtype)
-        else:
-            z_sample = q_mu.to(x.dtype)
-        pred_obs = self.obs_predictor(z_sample).float()
+        # 6. Deterministic Expected Predictive Coding Accuracy term:
+        #    Evaluates E_{q(z)}[||W_pred z - target||^2] = ||W_pred q_mu - target||^2
+        #    + q_var * ||W_pred||_col^2 analytically without Monte Carlo sampling, so
+        #    forward and activation-checkpoint recomputation are 100% deterministic!
+        pred_obs = self.obs_predictor(q_mu.to(x.dtype)).float()
         with torch.no_grad():
             target_obs = F.layer_norm(
                 self.obs_encoder(blended_base.detach()).float(),
                 (self.moral_latent_dim,),
             )
-        pred_error = F.mse_loss(pred_obs, target_obs, reduction="none").mean(
+        mean_sq_err = F.mse_loss(pred_obs, target_obs, reduction="none").mean(
             dim=-1, keepdim=True
         )
+        # Analytic expected variance trace under linear predictor: (1/D) * sum_j q_var_j * ||W[:, j]||^2
+        predictor_col_sq = (
+            self.obs_predictor.weight.float().pow(2).mean(dim=0)
+        )  # (moral_latent_dim,)
+        var_trace = (q_var * predictor_col_sq).sum(dim=-1, keepdim=True)
+        pred_error = mean_sq_err + var_trace
 
         # Total Variational Free Energy (Complexity KL + Accuracy prediction error) >= 0
         vfe = epistemic_kl + 0.25 * pred_error

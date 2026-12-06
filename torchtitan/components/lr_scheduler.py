@@ -220,10 +220,22 @@ class LRSchedulersContainer(Stateful, Configurable):
         return self.schedulers[0].state_dict()
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        # Load the same state_dict for all schedulers. The key value we're concerned
-        # within ``LRScheduler.state_dict()`` is ``last_epoch``, which is an integer
-        # that is immutable. As long as ``training.steps`` and ``lr_scheduler.warmup_steps``
-        # in the config remain unchanged when resuming from a checkpoint, this
-        # approach is safe. We call ``copy()`` here to ensure extra safety.
+        # Restore only step progression (`last_epoch`) while keeping `base_lrs` and
+        # `lr_lambdas` from the current config, then recompute current group LRs so
+        # CLI/config changes to `--optimizer.lr`, `--training.steps`, or `decay_ratio`
+        # immediately take effect upon resuming from a checkpoint!
+        last_epoch = state_dict.get("last_epoch", 0)
         for scheduler in self.schedulers:
+            base_lrs = list(scheduler.base_lrs)
             scheduler.load_state_dict(copy.deepcopy(state_dict))
+            scheduler.base_lrs = base_lrs
+            scheduler.last_epoch = last_epoch
+            values = [
+                base_lr * lmbda(scheduler.last_epoch)
+                for lmbda, base_lr in zip(scheduler.lr_lambdas, scheduler.base_lrs)
+            ]
+            for param_group, lr in zip(scheduler.optimizer.param_groups, values):
+                param_group["lr"] = lr
+            scheduler._last_lr = [
+                group["lr"] for group in scheduler.optimizer.param_groups
+            ]

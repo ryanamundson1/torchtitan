@@ -934,14 +934,37 @@ eleos_configs = {
 }
 
 
-def eleos_loss_fn(pred: tuple[torch.Tensor, torch.Tensor] | torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-    if isinstance(pred, tuple):
-        logits, moral_aux_loss = pred
-        ce_loss_sum = cross_entropy_loss(logits, labels)
-        local_valid_tokens = (labels != IGNORE_INDEX).sum()
-        return ce_loss_sum + moral_aux_loss * local_valid_tokens
+def eleos_loss_fn(
+    pred: tuple[torch.Tensor, torch.Tensor] | torch.Tensor,
+    labels: torch.Tensor,
+    z_loss_weight: float = 1e-4,
+) -> torch.Tensor:
+    logits = pred[0] if isinstance(pred, tuple) else pred
+    flat_logits = logits.flatten(0, 1).float()
+    flat_labels = labels.flatten(0, 1)
+    valid_mask = flat_labels != IGNORE_INDEX
+
+    ce_loss_sum = torch.nn.functional.cross_entropy(
+        flat_logits,
+        flat_labels,
+        reduction="sum",
+        ignore_index=IGNORE_INDEX,
+    )
+
+    # PaLM / OLMoE / DeepSeek-style logit Z-loss regularization:
+    # Gently anchors logsumexp(logits)^2 near 0 (~0.001 nat overhead) to prevent
+    # late-training output logit drift and sudden cross-entropy spikes.
+    if z_loss_weight > 0.0:
+        log_z = torch.logsumexp(flat_logits, dim=-1)
+        z_loss_sum = z_loss_weight * (log_z.pow(2) * valid_mask).sum()
     else:
-        return cross_entropy_loss(pred, labels)
+        z_loss_sum = 0.0
+
+    if isinstance(pred, tuple):
+        moral_aux_loss = pred[1]
+        local_valid_tokens = valid_mask.sum()
+        return ce_loss_sum + z_loss_sum + moral_aux_loss * local_valid_tokens
+    return ce_loss_sum + z_loss_sum
 
 
 def build_eleos_loss_fn(compile_config: CompileConfig, **kwargs):

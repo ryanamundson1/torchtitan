@@ -88,25 +88,24 @@ _ELEOS_PARAM_GROUPS = [
 def eleos_small() -> Trainer.Config:
     """Small scale training config (~420M params, 24 layers, tied embeddings).
 
-    Uses modern SLM training best practices (SmolLM2/3, Qwen3, OLMoE):
-    - Higher peak LR (1e-3) enabled by QK-Norm and clamped attention log-scales
-    - Warmup-Stable-Decay (WSD) schedule (decay_ratio=0.2) so training stays at
-      peak learning rate for 80% of steps before cosine cooldown, allowing seamless
-      continuation across 10k-50k+ steps without premature LR starvation
-    - Zero weight decay on norms, biases, and embeddings
+    Uses modern SLM training best practices (SmolLM2/3, Phi-3, Qwen3, OLMoE):
+    - Shuffled FineWeb-Edu + Cosmopedia-v2 textbook curriculum mix (`slm_edu_mix`)
+    - Stable peak LR (4e-4) + smooth cosine decay (`decay_ratio=0.5`) and tighter
+      gradient clipping (`max_norm=0.5`) to settle into low-loss basins without spikes
+    - Zero weight decay on norms, biases, priors, and embeddings
     """
     return Trainer.Config(
         hf_assets_path="./assets/hf/eleos-tokenizer",
         model_spec=model_registry("small"),
-        dataloader=HuggingFaceTextDataLoader.Config(dataset="fineweb_edu"),
+        dataloader=HuggingFaceTextDataLoader.Config(dataset="slm_edu_mix"),
         optimizer=OptimizersContainer.Config(
-            lr=1e-3,
+            lr=4e-4,
             weight_decay=0.1,
             param_groups=_ELEOS_PARAM_GROUPS,
         ),
         lr_scheduler=LRSchedulersContainer.Config(
             warmup_steps=500,
-            decay_ratio=0.2,
+            decay_ratio=0.5,
             decay_type="cosine",
             min_lr_factor=0.1,
         ),
@@ -114,7 +113,8 @@ def eleos_small() -> Trainer.Config:
             local_batch_size=1,
             global_batch_size=32,
             seq_len=1024,
-            steps=50000,
+            max_norm=0.5,
+            steps=35000,
         ),
         parallelism=ParallelismConfig(
             expert_parallel_degree=1,

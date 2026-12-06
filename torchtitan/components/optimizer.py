@@ -272,6 +272,21 @@ class OptimizersContainer(Optimizer, Stateful, Configurable, Generic[T]):
                         ):
                             p_state[k] = v.to(target_dtype)
 
+        # Preserve current config hyperparameters (lr, weight_decay, betas, eps)
+        # across checkpoint resume so CLI/config LR adjustments take effect instead
+        # of being silently overwritten by old checkpoint param_groups.
+        saved_group_hyperparams = [
+            [
+                {
+                    k: group[k]
+                    for k in ("lr", "initial_lr", "weight_decay", "betas", "eps")
+                    if k in group
+                }
+                for group in opt.param_groups
+            ]
+            for opt in self.optimizers
+        ]
+
         func = functools.partial(
             set_optimizer_state_dict,
             optim_state_dict=state_dict,
@@ -281,6 +296,11 @@ class OptimizersContainer(Optimizer, Stateful, Configurable, Generic[T]):
             ),
         )
         list(map(func, self.model_parts, self.optimizers))
+
+        for opt, group_hps in zip(self.optimizers, saved_group_hyperparams):
+            if len(opt.param_groups) == len(group_hps):
+                for group, hps in zip(opt.param_groups, group_hps):
+                    group.update(hps)
 
     def _validate_length(self, expected_length: int) -> None:
         assert expected_length == len(self.optimizers), (

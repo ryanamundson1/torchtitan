@@ -21,6 +21,56 @@ from torchtitan.protocols.module import Module
 
 # NOTE: keeping this for-loop implementation for comparison
 #       and readability, may remove later
+def _run_experts_bmm_padded(
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w3: torch.Tensor,
+    x: torch.Tensor,
+    num_tokens_per_expert: torch.Tensor,
+) -> torch.Tensor:
+    """Fused batched-GEMM fallback for pre-SM90 GPUs (e.g. T4, A100, MPS) with
+    moderate expert counts (num_experts <= 16).
+
+    Replaces 3 * num_experts sequential variable-shape matmuls with 3 single
+    padded ``torch.bmm`` Tensor Core calls and eliminates allocator fragmentation
+    from variable-length expert splits while staying mathematically exact.
+    """
+    num_experts, hidden_dim, dim = w1.shape
+    total_tokens = x.shape[0]
+    if total_tokens == 0:
+        return x
+
+    counts = num_tokens_per_expert.to(torch.int64)
+    # Round capacity to a multiple of 16 for Tensor Core alignment & stable caching allocator blocks
+    max_cnt = max(16, ((int(counts.max().item()) + 15) // 16) * 16)
+
+    # Compute destination flat index in (num_experts, max_cnt) for each sorted token
+    offsets = torch.cumsum(counts, dim=0) - counts  # (E,)
+    expert_ids = torch.repeat_interleave(
+        torch.arange(num_experts, device=x.device, dtype=torch.int64),
+        counts,
+        output_size=total_tokens,
+    )
+    local_pos = (
+        torch.arange(total_tokens, device=x.device, dtype=torch.int64)
+        - offsets[expert_ids]
+    )
+    flat_slots = expert_ids * max_cnt + local_pos  # (total_tokens,)
+
+    x_padded = x.new_zeros((num_experts * max_cnt, dim))
+    x_padded.index_copy_(0, flat_slots, x)
+    x_padded = x_padded.view(num_experts, max_cnt, dim)
+
+    # Concatenate w1 and w3 along hidden_dim for a single fused gate+up BMM!
+    w13 = torch.cat([w1, w3], dim=1)  # (E, 2 * hidden_dim, dim)
+    gate_up = torch.bmm(x_padded, w13.transpose(-2, -1))  # (E, max_cnt, 2 * hidden_dim)
+    h1, h3 = gate_up.split(hidden_dim, dim=-1)
+    h = F.silu(h1) * h3
+    out_padded = torch.bmm(h, w2.transpose(-2, -1)).view(num_experts * max_cnt, dim)
+
+    return out_padded.index_select(0, flat_slots)
+
+
 def _run_experts_for_loop(
     w1: torch.Tensor,
     w2: torch.Tensor,
@@ -28,6 +78,9 @@ def _run_experts_for_loop(
     x: torch.Tensor,
     num_tokens_per_expert: torch.Tensor,
 ) -> torch.Tensor:
+    if w1.shape[0] <= 16 and x.shape[0] > 0:
+        return _run_experts_bmm_padded(w1, w2, w3, x, num_tokens_per_expert)
+
     # NOTE: this would incur a synchronization between device and host
     num_tokens_per_expert_list = num_tokens_per_expert.tolist()
 

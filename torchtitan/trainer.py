@@ -833,6 +833,21 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
         config = self.config
 
         self.checkpointer.load(step=config.checkpoint.load_step)
+        # If resuming from a checkpoint with dataloader excluded from loading,
+        # advance the streaming dataset epoch by step so resumed sessions never
+        # re-train on the exact same initial shard prefix from step 0.
+        if (
+            self.step > 0
+            and "dataloader" in config.checkpoint.exclude_from_loading
+            and hasattr(self.dataloader, "dataset")
+        ):
+            ds_obj = getattr(self.dataloader.dataset, "_data", None)
+            if ds_obj is not None and hasattr(ds_obj, "set_epoch"):
+                ds_obj.set_epoch(self.step)
+                logger.info(
+                    f"Advanced streaming dataset shuffle epoch to {self.step} "
+                    "(dataloader was excluded from checkpoint load)."
+                )
         logger.info(f"Training starts at step {self.step + 1}")
 
         with (
