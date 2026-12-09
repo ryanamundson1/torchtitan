@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import functools
+import math
 import re
 from collections import defaultdict
 from collections.abc import Iterator
@@ -21,7 +22,7 @@ from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
 )
 from torch.distributed.checkpoint.stateful import Stateful
-from torch.distributed.tensor import Replicate
+from torch.distributed.tensor import DTensor, Replicate, Shard
 from torch.optim import Optimizer
 from torchtitan.config import Configurable
 from torchtitan.distributed import ParallelDims
@@ -57,6 +58,181 @@ class ParamGroupConfig:
     beta2: float | None = None
     """Override betas for this group. None means use the global optimizer betas.
     Each can be overridden independently."""
+
+    use_muon: bool | None = None
+    """When using HybridMuonAdamW ('Muon'), set False to force AdamW on this group
+    (e.g. token embeddings and vocabulary output head)."""
+
+
+def _zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
+    """Quintic Newton-Schulz iteration to compute the orthogonal factor of G
+    (Keller Jordan / Moonlight / Muon 2025-2026).
+
+    Supports both 2D matrices ``(M, N)`` and 3D batched expert matrices ``(E, M, N)``.
+    Runs in bfloat16 on CUDA/MPS (float32 fallback on CPU) for high Tensor Core throughput.
+    """
+    assert G.ndim in (2, 3), f"Expected 2D or 3D tensor for Muon, got {G.ndim}D"
+    a, b, c = (3.4445, -4.7750, 2.0315)
+    compute_dtype = torch.bfloat16 if G.device.type in ("cuda", "mps") else torch.float32
+    X = G.to(compute_dtype)
+    transposed = X.size(-2) > X.size(-1)
+    if transposed:
+        X = X.transpose(-2, -1)
+
+    # Spectral norm upper-bound normalization via Frobenius norm
+    norm = X.norm(dim=(-2, -1), keepdim=True).clamp(min=1e-7)
+    X = X / norm
+
+    for _ in range(steps):
+        A = torch.matmul(X, X.transpose(-2, -1))
+        B = b * A + c * torch.matmul(A, A)
+        X = a * X + torch.matmul(B, X)
+
+    if transposed:
+        X = X.transpose(-2, -1)
+    return X
+
+
+class HybridMuonAdamW(Optimizer):
+    """FSDP2/DTensor-aware Hybrid Muon + AdamW optimizer (Moonlight / Kimi style).
+
+    - Applies **Muon** (Nesterov momentum + 5-step Newton-Schulz orthogonalization +
+      Moonlight ``0.2 * sqrt(max(M, N))`` RMS-matched scaling) to internal 2D/3D
+      hidden weight matrices with ``min(M, N) >= 16``, allowing it to share the exact
+      same learning rate and weight decay schedule as AdamW!
+    - Applies **AdamW** automatically to 1D norms/biases/scalars, small projection
+      vectors (e.g. ``1 x H`` routing heads), and any parameter group marked with
+      ``use_muon=False`` (such as token embeddings and vocabulary output projections).
+    - Uses identical ``exp_avg`` / ``exp_avg_sq`` state keys so checkpoints can be
+      hot-loaded seamlessly between pure AdamW and HybridMuonAdamW!
+    """
+
+    def __init__(
+        self,
+        params,
+        lr: float = 4e-4,
+        betas: tuple[float, float] = (0.9, 0.95),
+        eps: float = 1e-8,
+        weight_decay: float = 0.1,
+        muon_momentum: float = 0.95,
+        ns_steps: int = 5,
+        use_muon: bool = True,
+        fused: bool = False,
+        foreach: bool = False,
+    ):
+        defaults = dict(
+            lr=lr,
+            betas=betas,
+            eps=eps,
+            weight_decay=weight_decay,
+            muon_momentum=muon_momentum,
+            ns_steps=ns_steps,
+            use_muon=use_muon,
+            fused=fused,
+            foreach=foreach,
+        )
+        super().__init__(params, defaults)
+
+    @staticmethod
+    def _is_muon_eligible(p: torch.Tensor, group: dict[str, Any]) -> bool:
+        if not group.get("use_muon", True):
+            return False
+        if p.ndim not in (2, 3):
+            return False
+        # Exclude 1-row scalar gate outputs (e.g. gate_fc2: [1, H]) from orthogonalization
+        if min(p.shape[-2], p.shape[-1]) < 16:
+            return False
+        return True
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            lr = group["lr"]
+            beta1, beta2 = group["betas"]
+            eps = group["eps"]
+            wd = group["weight_decay"]
+            mom = group.get("muon_momentum", 0.95)
+            ns_steps = group.get("ns_steps", 5)
+
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                grad = p.grad
+                state = self.state[p]
+
+                if len(state) == 0:
+                    state["step"] = torch.zeros((), dtype=torch.float32, device=p.device)
+                    state["exp_avg"] = torch.zeros_like(
+                        p, memory_format=torch.preserve_format
+                    )
+                    state["exp_avg_sq"] = torch.zeros_like(
+                        p, memory_format=torch.preserve_format
+                    )
+
+                state["step"] += 1
+                step_t = float(state["step"].item())
+                exp_avg = state["exp_avg"]
+
+                if self._is_muon_eligible(p, group):
+                    # 1. Nesterov momentum update (works identically on Tensor and DTensor)
+                    exp_avg.lerp_(grad.to(exp_avg.dtype), 1.0 - mom)
+                    g_nesterov = grad.to(exp_avg.dtype).lerp(exp_avg, mom)
+
+                    # 2. Gather full matrix if sharded by FSDP2 / TP DTensor
+                    if isinstance(g_nesterov, DTensor):
+                        mesh = g_nesterov.device_mesh
+                        orig_placements = g_nesterov.placements
+                        if all(isinstance(pl, Shard) and pl.dim == 0 for pl in orig_placements) and g_nesterov.ndim == 3 and g_nesterov.to_local().shape[0] >= 1:
+                            # 3D GroupedExperts sharded on expert dim 0: each rank already owns full (M, N) expert slices!
+                            u_local = _zeropower_via_newtonschulz5(
+                                g_nesterov.to_local(), steps=ns_steps
+                            ).to(p.dtype)
+                            update = DTensor.from_local(
+                                u_local, mesh, orig_placements, run_check=False
+                            )
+                        else:
+                            full_g = g_nesterov.full_tensor()
+                            full_u = _zeropower_via_newtonschulz5(
+                                full_g, steps=ns_steps
+                            ).to(p.dtype)
+                            update = DTensor.from_local(
+                                full_u,
+                                mesh,
+                                [Replicate()] * mesh.ndim,
+                                run_check=False,
+                            ).redistribute(mesh, orig_placements)
+                    else:
+                        update = _zeropower_via_newtonschulz5(
+                            g_nesterov, steps=ns_steps
+                        ).to(p.dtype)
+
+                    # Moonlight RMS-matched scale: 0.2 * sqrt(max(M, N)) aligns Muon's
+                    # update RMS with AdamW so a single shared LR & WD works out-of-the-box!
+                    scale = 0.2 * math.sqrt(max(p.shape[-2], p.shape[-1]))
+                    if wd != 0.0:
+                        p.mul_(1.0 - lr * wd)
+                    p.add_(update, alpha=-lr * scale)
+                else:
+                    # Standard decoupled AdamW path (1D norms, biases, embeddings, output head)
+                    exp_avg_sq = state["exp_avg_sq"]
+                    g_fp = grad.to(exp_avg.dtype)
+                    if wd != 0.0:
+                        p.mul_(1.0 - lr * wd)
+                    exp_avg.lerp_(g_fp, 1.0 - beta1)
+                    exp_avg_sq.mul_(beta2).addcmul_(g_fp, g_fp, value=1.0 - beta2)
+
+                    bias_correction1 = 1.0 - beta1 ** step_t
+                    bias_correction2 = 1.0 - beta2 ** step_t
+                    step_size = lr / bias_correction1
+                    denom = (exp_avg_sq.sqrt() / math.sqrt(bias_correction2)).add_(eps)
+                    p.addcdiv_(exp_avg, denom, value=-step_size)
+
+        return loss
 
 
 T = TypeVar("T", bound=Optimizer)
@@ -128,7 +304,11 @@ class OptimizersContainer(Optimizer, Stateful, Configurable, Generic[T]):
 
     @staticmethod
     def _resolve_optimizer_cls(name: str) -> type:
-        optimizer_classes = {"Adam": torch.optim.Adam, "AdamW": torch.optim.AdamW}
+        optimizer_classes = {
+            "Adam": torch.optim.Adam,
+            "AdamW": torch.optim.AdamW,
+            "Muon": HybridMuonAdamW,
+        }
         if name not in optimizer_classes:
             raise NotImplementedError(f"Optimizer {name} not added.")
         return optimizer_classes[name]
@@ -204,6 +384,8 @@ class OptimizersContainer(Optimizer, Stateful, Configurable, Generic[T]):
                     pg.beta1 if pg.beta1 is not None else default_beta1,
                     pg.beta2 if pg.beta2 is not None else default_beta2,
                 )
+            if pg.use_muon is not None and config.name == "Muon":
+                group_kwargs["use_muon"] = pg.use_muon
             result.append({"params": grouped_params[i], **group_kwargs})
 
         return result
@@ -279,7 +461,14 @@ class OptimizersContainer(Optimizer, Stateful, Configurable, Generic[T]):
             [
                 {
                     k: group[k]
-                    for k in ("lr", "initial_lr", "weight_decay", "betas", "eps")
+                    for k in (
+                        "lr",
+                        "initial_lr",
+                        "weight_decay",
+                        "betas",
+                        "eps",
+                        "use_muon",
+                    )
                     if k in group
                 }
                 for group in opt.param_groups

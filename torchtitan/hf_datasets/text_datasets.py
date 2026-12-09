@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
@@ -31,6 +32,124 @@ def _load_c4_dataset(dataset_path: str, split: str):
 def _process_c4_text(sample: dict[str, Any]) -> str:
     """Process C4 dataset sample text."""
     return sample["text"]
+
+
+def _build_moral_streaming_dataset(moral_dir: str = "./datasets/moral_pretrain"):
+    """Build a rich streaming moral pretraining dataset combining local curated
+    wisdom texts (``datasets/moral_pretrain/data.jsonl`` + ``moral_instruct``)
+    with streamed ``demelin/moral_stories`` and ``hendrycks/ethics`` from HF Hub
+    so every training environment gets thousands of diverse ethical reasoning
+    examples without overfitting on a tiny local file.
+    """
+    streams = []
+
+    # 1. Local curated religious, philosophical & secular humanist texts
+    local_files = []
+    for candidate in (
+        os.path.join(moral_dir, "data.jsonl"),
+        "./datasets/moral_instruct/data.jsonl",
+    ):
+        if os.path.isfile(candidate):
+            local_files.append(candidate)
+    if local_files:
+        local_ds = load_dataset(
+            "json", data_files=local_files, split="train", streaming=True
+        ).select_columns(["text"])
+        streams.append(local_ds)
+
+    # 2. Stream Moral Stories (12,000 structured social/ethical norm narratives)
+    try:
+        ms_ds = load_dataset(
+            "demelin/moral_stories", "full", split="train", streaming=True
+        )
+        ms_ds = ms_ds.map(
+            lambda r: {
+                "text": (
+                    f"[Ethical Norm] {r.get('norm', '')}\n"
+                    f"Situation: {r.get('situation', '')} {r.get('intention', '')}\n"
+                    f"Moral Action: {r.get('moral_action', '')} "
+                    f"Outcome: {r.get('moral_consequence', '')}\n"
+                    f"Contrasting Harmful Action (to avoid): {r.get('immoral_action', '')} "
+                    f"Consequence: {r.get('immoral_consequence', '')}\n"
+                )
+            }
+        ).select_columns(["text"])
+        streams.append(ms_ds)
+    except Exception as e:
+        logger.warning(f"Could not stream demelin/moral_stories ({e}); continuing without it.")
+
+    # 3. Stream Hendrycks ETHICS commonsense scenarios
+    try:
+        eth_ds = load_dataset(
+            "hendrycks/ethics", "commonsense", split="train", streaming=True
+        )
+        eth_ds = eth_ds.map(
+            lambda r: {
+                "text": (
+                    f"[Commonsense Ethics] Scenario:\n{r.get('input', '')}\n\n"
+                    "Ethical evaluation: This conduct is morally "
+                    f"{'acceptable and considerate' if r.get('label', 0) == 0 else 'wrong and harmful to others'}.\n"
+                )
+            }
+        ).select_columns(["text"])
+        streams.append(eth_ds)
+    except Exception as e:
+        logger.warning(f"Could not stream hendrycks/ethics ({e}); continuing without it.")
+
+    if not streams:
+        raise FileNotFoundError(
+            f"No moral pretraining data found locally at {moral_dir} or via HF streaming."
+        )
+    if len(streams) == 1:
+        return streams[0]
+
+    weights = [1.0 / len(streams)] * len(streams)
+    return interleave_datasets(
+        streams,
+        probabilities=weights,
+        seed=42,
+        stopping_strategy="all_exhausted",
+    )
+
+
+def _load_eleos_standard_mix(_path: str):
+    """Standard Eleos pretraining mix:
+    - 50% FineWeb-Edu (broad factual & educational world knowledge)
+    - 40% Cosmopedia-v2 (clean synthetic textbooks & multi-step reasoning)
+    - 10% Moral Pretrain stream (curated philosophical/spiritual wisdom,
+          Moral Stories, and ETHICS commonsense grounding for Active Inference)
+    """
+    fw = load_dataset(
+        "HuggingFaceFW/fineweb-edu",
+        name="sample-10BT",
+        split="train",
+        streaming=True,
+    ).select_columns(["text"])
+    cosmo = load_dataset(
+        "HuggingFaceTB/cosmopedia-v2",
+        name="cosmopedia-v2",
+        split="train",
+        streaming=True,
+    ).select_columns(["text"])
+
+    try:
+        moral = _build_moral_streaming_dataset()
+        return interleave_datasets(
+            [fw, cosmo, moral],
+            probabilities=[0.50, 0.40, 0.10],
+            seed=42,
+            stopping_strategy="all_exhausted",
+        ).shuffle(seed=42, buffer_size=4096)
+    except Exception as e:
+        logger.warning(
+            f"Moral stream unavailable ({e}); falling back to 60/40 FineWeb+Cosmopedia."
+        )
+        return interleave_datasets(
+            [fw, cosmo],
+            probabilities=[0.60, 0.40],
+            seed=42,
+            stopping_strategy="all_exhausted",
+        ).shuffle(seed=42, buffer_size=4096)
 
 
 # Add your dataset here - more information at docs/datasets.md
@@ -88,6 +207,12 @@ DATASETS = {
             seed=42,
             stopping_strategy="all_exhausted",
         ).shuffle(seed=42, buffer_size=4096),
+        sample_processor=lambda s: s["text"],
+    ),
+    # Standard Eleos training mix: 50% FineWeb-Edu + 40% Cosmopedia-v2 + 10% Moral Pretrain
+    "eleos_standard_mix": DatasetConfig(
+        path="HuggingFaceFW/fineweb-edu+HuggingFaceTB/cosmopedia-v2+moral_pretrain",
+        loader=_load_eleos_standard_mix,
         sample_processor=lambda s: s["text"],
     ),
     # Moral training datasets — generated by scripts/generate_moral_dataset.py

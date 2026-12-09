@@ -1,49 +1,48 @@
-name: torchtitan-runpod-demo
+name: eleos-small-runpod
 
 resources:
   cloud: runpod
-  # Requesting a single high-end GPU for a test run. Change to H100:1 or A100:8 as needed.
-  accelerators: A100:1
-  # Use spot instances to save up to 60-70% on compute costs
+  # Single A100-80GB or H100-80GB gives native BF16 Tensor Cores (40,000-65,000+ tps)
+  # Change to H100:1 for Hopper native grouped_mm MoE acceleration!
+  accelerators: A100-80GB:1
   use_spot: true
-  # RunPod images default to root; this ensures smooth workspace setup
-  any_of:
-    - image_id: runpod/pytorch:2.4.0-py3.10-cuda12.1.1-developer-base
+  disk_size: 150
 
-# Transfer your training files, configuration data, or dataset recipes to the Pod
+workdir: .
+
 envs:
-  MODEL_SIZE: "eleos-16b" # Change to "llama3-70b" or "llama3-demo" depending on your GPU choice
+  ELEOS_CONFIG: "eleos_small"
+  TOTAL_STEPS: "60000"
+  INITIAL_CHECKPOINT: ""  # Optional path on pod, e.g. /workspace/checkpoints/step-19750
 
 setup: |
-  echo "Setting up dependencies for TorchTitan..."
-  
-  # Ensure git and system utilities are up to date
-  apt-get update && apt-get install -y git build-essential
-
-  # Clone the official TorchTitan repository if it doesn't exist
-  if [ ! -d "torchtitan" ]; then
-    git clone https://github.com
-  fi
-  
-  cd torchtitan
-  
-  # Install necessary PyTorch ecosystem packages (TensorParallel, ContextParallel essentials)
+  set -e
+  echo "Setting up TorchTitan + Eleos dependencies on RunPod..."
   pip install --upgrade pip
   pip install -r requirements.txt
-  
-  # Pre-download tiny or tokenizer files if required by your script variant
-  python -c "import ticket; print('TorchTitan dependencies successfully verified!')"
+  python3 -c "import torch, datasets, tyro; print('PyTorch:', torch.__version__, 'CUDA:', torch.cuda.get_device_name(0))"
 
 run: |
-  cd torchtitan
-  
-  echo "Starting TorchTitan training job via PyTorch distributed execution engine..."
-  
-  # RunPod exposes the active GPU cleanly to torchrun.
-  # This executes the default pre-training recipe. For larger models, point to the 8B or 70B TOML configurations.
-  torchrun --nproc_per_node=1 train.py \
-    --config_file train_configs/eleos_16b.toml \
-    training.max_steps=20 \
-    training.data_parallel_degree=1 \
-    training.tensor_parallel_degree=1 \
-    metrics.enable_tensorboard=True
+  set -e
+  export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+  EXTRA_ARGS=""
+  if [ -n "$INITIAL_CHECKPOINT" ] && [ -d "$INITIAL_CHECKPOINT" ]; then
+    EXTRA_ARGS="--checkpoint.initial_load_path $INITIAL_CHECKPOINT --checkpoint.no_initial_load_model_only --checkpoint.exclude_from_loading dataloader"
+  fi
+
+  # On an 80GB A100/H100, local_batch_size=16 with selective AC maximizes BF16 Tensor Core MFU!
+  torchrun --nproc_per_node=1 -m torchtitan.train \
+    --module eleos \
+    --config "$ELEOS_CONFIG" \
+    --training.global_batch_size 64 \
+    --training.local_batch_size 16 \
+    --training.seq_len 2048 \
+    --training.steps "$TOTAL_STEPS" \
+    --activation_checkpoint.mode selective \
+    --checkpoint.enable \
+    --checkpoint.folder ./outputs/checkpoint \
+    --checkpoint.interval 500 \
+    --checkpoint.keep_latest_k 3 \
+    --metrics.enable_tensorboard \
+    $EXTRA_ARGS

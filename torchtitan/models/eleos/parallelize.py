@@ -218,9 +218,14 @@ def _apply_dha_tp(
                 input_layouts=(sp_layout, Replicate(), None, positions_sharding),
                 desired_input_layouts=(Replicate(), Replicate(), None, positions_sharding),
             ),
-            # Shared KV compression — no sharding (small, shared across hemispheres)
+            # Shared KV compression & per-head QK-Norms — replicate across TP ranks
             "attention.wkv_a": NoParallel(),
             "attention.kv_norm": NoParallel(),
+            "attention.q_pe_norm_logical": NoParallel(),
+            "attention.q_pe_norm_gen": NoParallel(),
+            "attention.k_pe_norm": NoParallel(),
+            "attention.k_nope_norm_logical": NoParallel(),
+            "attention.k_nope_norm_gen": NoParallel(),
             # KV B expands to full head space — shard colwise
             "attention.wkv_b": ColwiseParallel(use_local_output=False),
             # Inner attention kernel

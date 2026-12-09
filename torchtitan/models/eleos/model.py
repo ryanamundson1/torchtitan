@@ -634,6 +634,46 @@ class DualHemisphereAttention(BaseAttention):
         self.kv_norm = config.kv_norm.build()
         self.wkv_b = config.wkv_b.build()
 
+        # ---- Full Per-Head QK-Norm (Qwen3 / Gemma 3 style, hot-loadable) ----
+        # Normalizes RoPE query/key projections and decompressed per-head k_nope
+        # so semantic (nope) and positional (rope) sub-vectors have balanced scale.
+        self.q_pe_norm_logical = RMSNorm(
+            RMSNorm.Config(
+                normalized_shape=self.qk_rope_head_dim,
+                param_init={"weight": nn.init.ones_},
+            )
+        )
+        self.q_pe_norm_gen = RMSNorm(
+            RMSNorm.Config(
+                normalized_shape=self.qk_rope_head_dim,
+                param_init={"weight": nn.init.ones_},
+            )
+        )
+        self.k_pe_norm = RMSNorm(
+            RMSNorm.Config(
+                normalized_shape=self.qk_rope_head_dim,
+                param_init={"weight": nn.init.ones_},
+            )
+        )
+        self.k_nope_norm_logical = RMSNorm(
+            RMSNorm.Config(
+                normalized_shape=self.qk_nope_head_dim_logical,
+                param_init={"weight": nn.init.ones_},
+            )
+        )
+        self.k_nope_norm_gen = RMSNorm(
+            RMSNorm.Config(
+                normalized_shape=self.qk_nope_head_dim_gen,
+                param_init={"weight": nn.init.ones_},
+            )
+        )
+
+        # ---- Value Residual Gates (ResFormer / modded-nanogpt, zero-init) ----
+        # Mixes Layer 0's shared KV latent anchor into deeper layers:
+        # kv_lat' = kv_lat + tanh(v_resid_lambda) * kv_lat_anchor
+        # Zero-initialized so hot-loaded checkpoints start identical at step 0!
+        self.v_resid_lambda = nn.Parameter(torch.zeros(1))
+
         # ---- Output projections ----
         self.wo_logical = config.wo_logical.build()
         self.wo_gen = config.wo_gen.build()
@@ -685,6 +725,7 @@ class DualHemisphereAttention(BaseAttention):
         """
         nn.init.zeros_(self.logical_attn_log_scale)
         nn.init.zeros_(self.gen_attn_log_scale)
+        nn.init.zeros_(self.v_resid_lambda)
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -715,29 +756,28 @@ class DualHemisphereAttention(BaseAttention):
         x: torch.Tensor,
         freqs_cis: torch.Tensor,
         positions: torch.Tensor | None,
+        kv_lat_anchor: torch.Tensor | None = None,
     ) -> tuple[
         tuple[torch.Tensor, torch.Tensor],
         tuple[torch.Tensor, torch.Tensor],
+        torch.Tensor,
     ]:
-        """Compute shared KV compression and return per-hemisphere ``(k, v)`` pairs.
-
-        The ``wkv_b`` output is laid out as ``[logical_block | gen_block]``, where
-        each block is sized to its hemisphere's own ``qk_nope_head_dim`` and
-        ``v_head_dim``.  This lets the logical hemisphere carry deeper (wider)
-        key/value representations while the creative hemisphere uses shallower,
-        broader ones — directly modelling the fine vs. coarse temporal integration
-        windows of the biological hemispheres.
-
-        Returns:
-            ``(k_logical, v_logical), (k_gen, v_gen)`` — per-hemisphere tensors:
-            k shaped ``(B, S, n_heads, qk_head_dim)``,
-            v shaped ``(B, S, n_heads, v_head_dim)``.
+        """Compute shared KV compression and return per-hemisphere ``(k, v)`` pairs
+        plus the normalized KV latent (used as Layer-0 Value Residual anchor).
         """
         kv = self.wkv_a(x)
         kv_lat, k_pe = torch.split(kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        # Normalize k_pe prior to RoPE so positional keys match normalized query scale
+        k_pe = self.k_pe_norm(k_pe)
         # k_pe: (B, S, rope_dim) → unsqueeze head dim for RoPE → (B, S, 1, rope_dim)
         k_pe = apply_rotary_emb_single_complex(k_pe.unsqueeze(2), freqs_cis, positions)
-        kv_lat = self.wkv_b(self.kv_norm(kv_lat))
+
+        kv_lat_normed = self.kv_norm(kv_lat)
+        if kv_lat_anchor is not None:
+            # Value Residual mixin from Layer 0's KV latent (zero at init for hot-load)
+            v_mix = torch.tanh(self.v_resid_lambda).to(kv_lat_normed.dtype)
+            kv_lat_normed = kv_lat_normed + v_mix * kv_lat_anchor
+        kv_lat_expanded = self.wkv_b(kv_lat_normed)
 
         bsz, seqlen, _ = x.shape
 
@@ -749,7 +789,7 @@ class DualHemisphereAttention(BaseAttention):
             self.qk_nope_head_dim_gen + self.v_head_dim_gen
         )
         kv_lat_log, kv_lat_gen = torch.split(
-            kv_lat, [logical_kv_flat, gen_kv_flat], dim=-1
+            kv_lat_expanded, [logical_kv_flat, gen_kv_flat], dim=-1
         )
 
         # --- Logical hemisphere ---
@@ -760,6 +800,7 @@ class DualHemisphereAttention(BaseAttention):
         k_nope_log, v_log = torch.split(
             kv_lat_log, [self.qk_nope_head_dim_logical, self.v_head_dim_logical], dim=-1
         )
+        k_nope_log = self.k_nope_norm_logical(k_nope_log)
         k_log = torch.cat(
             [k_nope_log, k_pe.expand(-1, -1, self.n_logical_heads, -1)], dim=-1
         )
@@ -772,11 +813,12 @@ class DualHemisphereAttention(BaseAttention):
         k_nope_gen, v_gen = torch.split(
             kv_lat_gen, [self.qk_nope_head_dim_gen, self.v_head_dim_gen], dim=-1
         )
+        k_nope_gen = self.k_nope_norm_gen(k_nope_gen)
         k_gen = torch.cat(
             [k_nope_gen, k_pe.expand(-1, -1, self.n_gen_heads, -1)], dim=-1
         )
 
-        return (k_log, v_log), (k_gen, v_gen)
+        return (k_log, v_log), (k_gen, v_gen), kv_lat_normed
 
     def _hemisphere_forward(
         self,
@@ -818,13 +860,15 @@ class DualHemisphereAttention(BaseAttention):
         )
         softmax_scale = softmax_scale_base * torch.clamp(attn_log_scale, min=-2.0, max=2.0).exp()
 
-        # Q projection and RoPE
+        # Q projection and Full QK-Norm + RoPE
         q = self._project_q(x, bsz, seqlen, n_heads, is_logical)
         q_nope, q_pe = torch.split(q, [qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         if self.q_lora_rank == 0:
-            # Apply per-head Q-Norm on q_nope to match kv_norm and stabilize attention
+            # Apply per-head Q-Norm on q_nope to match k_nope_norm and stabilize attention
             q_norm = self.q_norm_logical if is_logical else self.q_norm_gen
             q_nope = q_norm(q_nope)
+        q_pe_norm = self.q_pe_norm_logical if is_logical else self.q_pe_norm_gen
+        q_pe = q_pe_norm(q_pe)
         q_pe = apply_rotary_emb_single_complex(q_pe, freqs_cis, positions)
         q = torch.cat([q_nope, q_pe], dim=-1)
 
@@ -870,21 +914,26 @@ class DualHemisphereAttention(BaseAttention):
         freqs_cis: torch.Tensor,
         attention_masks: AttentionMasksType | None,
         positions: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        kv_lat_anchor: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Args:
             x:                ``(batch, seq, dim)``
             freqs_cis:        RoPE frequency cache
             attention_masks:  causal / block-causal mask
             positions:        optional position indices for RoPE
+            kv_lat_anchor:    optional Layer-0 KV latent anchor for Value Residual
 
         Returns:
             blended:          ``(batch, seq, dim)`` — morally-routed output
-            moral_score:      ``(batch, seq, 1)``   — per-token moral alignment
+            moral_score:      ``(batch, seq, 1)``   — per-token VFE
             adversarial_prob: ``(batch, seq, 1)``   — per-token adversarial prob
+            kv_lat_normed:    ``(batch, seq, kv_lora_rank)`` — normalized KV latent
         """
         # Compute shared KV once — avoids duplicate wkv_a / wkv_b computation.
-        (k_log, v_log), (k_gen, v_gen) = self._compute_kv(x, freqs_cis, positions)
+        (k_log, v_log), (k_gen, v_gen), kv_lat_normed = self._compute_kv(
+            x, freqs_cis, positions, kv_lat_anchor=kv_lat_anchor
+        )
 
         logical_out = self._hemisphere_forward(
             x, freqs_cis, attention_masks, positions,
@@ -900,7 +949,7 @@ class DualHemisphereAttention(BaseAttention):
             logical_out, gen_out = self.corpus_callosum(x, logical_out, gen_out)
 
         blended, moral_score, adversarial_prob = self.moral_governor(x, logical_out, gen_out)
-        return blended, moral_score, adversarial_prob
+        return blended, moral_score, adversarial_prob, kv_lat_normed
 
 
 # ---------------------------------------------------------------------------
@@ -908,11 +957,12 @@ class DualHemisphereAttention(BaseAttention):
 # ---------------------------------------------------------------------------
 
 class EleosTransformerBlock(TransformerBlock):
-    """Transformer block wiring DualHemisphereAttention and MoralGovernor.
+    """Transformer block wiring DualHemisphereAttention, MoralGovernor,
+    Value Residuals, and x0 Embedding Skip Connections (ResFormer / modded-nanogpt).
 
-    Pre-norm residual connection is applied as usual.  The attention output is
-    the *morally-blended* output from :class:`DualHemisphereAttention`.
-    Moral scores are surfaced to the model-level loss via return values.
+    Pre-norm residual connection is applied as usual, augmented by a zero-initialized
+    learned ``x0_skip_lambda`` embedding skip mixin so early token identity flows
+    cleanly through deep 24+ layer stacks without vanishing gradients.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -936,28 +986,44 @@ class EleosTransformerBlock(TransformerBlock):
             assert config.feed_forward is not None
             self.feed_forward = config.feed_forward.build()
 
+        # Learned x0 token-embedding residual skip weight (zero-init for hot-load)
+        self.x0_skip_lambda = nn.Parameter(torch.zeros(1))
+
+    def _init_self_parameters(self) -> None:
+        nn.init.zeros_(self.x0_skip_lambda)
+
     def forward(
         self,
         x: torch.Tensor,
         freqs_cis: torch.Tensor,
         attention_masks: AttentionMasksType | None,
         positions: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        x0: torch.Tensor | None = None,
+        kv_lat_anchor: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Returns:
             x:                ``(batch, seq, dim)`` — hidden state after block
-            moral_score:      ``(batch, seq, 1)``   — block's moral alignment score
+            moral_score:      ``(batch, seq, 1)``   — block's VFE
             adversarial_prob: ``(batch, seq, 1)``   — block's adversarial detection
+            kv_lat_normed:    ``(batch, seq, kv_lora_rank)`` — block's KV latent
         """
-        attn_out, moral_score, adversarial_prob = self.attention(
-            self.attention_norm(x), freqs_cis, attention_masks, positions
+        if x0 is not None:
+            x = x + torch.tanh(self.x0_skip_lambda).to(x.dtype) * x0
+
+        attn_out, moral_score, adversarial_prob, kv_lat_normed = self.attention(
+            self.attention_norm(x),
+            freqs_cis,
+            attention_masks,
+            positions,
+            kv_lat_anchor=kv_lat_anchor,
         )
         x = x + attn_out
         if self.moe_enabled:
             x = x + self.moe(self.ffn_norm(x))
         else:
             x = x + self.feed_forward(self.ffn_norm(x))
-        return x, moral_score, adversarial_prob
+        return x, moral_score, adversarial_prob, kv_lat_normed
 
 
 # ---------------------------------------------------------------------------
@@ -986,6 +1052,11 @@ class EleosModel(Decoder):
         vocab_size: int = 102400
         enable_weight_tying: bool = False
         moral_loss_weight: float = 1e-3
+        future_loss_weight: float = 0.05
+        """Weight on Future Summary Prediction (Soft-MTP latent lookahead) loss.
+        Trains the backbone representation h_t to anticipate h_{t+1} without
+        extra vocabulary logit allocation, sharpening multi-token planning.
+        """
         """Weight applied to the moral auxiliary loss term.
 
         Analogous to the MoE load-balance loss coefficient.
@@ -1097,6 +1168,13 @@ class EleosModel(Decoder):
             self.tok_embeddings.weight = self.output.weight
 
         self.moral_loss_weight = config.moral_loss_weight
+        self.future_loss_weight = config.future_loss_weight
+        # Future Summary Predictor (Soft-MTP latent lookahead head, training-only):
+        # Predicts normalized next-step hidden state h_{t+1} from h_t via a gated
+        # residual MLP so h_t encodes multi-step lookahead concepts rather than
+        # myopic bigrams. Zero-cost during inference (skipped when return_moral_loss=False).
+        self.mtp_fc1 = _InitLinear(config.dim, config.dim, bias=False, init_std=0.02)
+        self.mtp_fc2 = _InitLinear(config.dim, config.dim, bias=False, init_std=0.01)
         # Accumulate moral scores across all layers during a forward pass.
         # Registered as a non-persistent buffer so it lives on the right device.
         self.register_buffer(
@@ -1145,32 +1223,30 @@ class EleosModel(Decoder):
         else:
             h = tokens
 
-        # Build block-causal document mask once per forward pass when packed
-        # document positions reset mid-sequence and no explicit Flex/Varlen mask
-        # was supplied. Prevents cross-document attention contamination & RoPE
-        # position collisions across unrelated packed articles.
-        if (
-            attention_masks is None
-            and positions is not None
-            and positions.ndim == 2
-            and positions.shape[1] > 1
-        ):
-            doc_starts = positions[:, 1:] == 0  # (B, S - 1)
-            if doc_starts.any():
-                seqlen = positions.shape[1]
-                doc_ids = torch.zeros_like(positions, dtype=torch.int32)
-                doc_ids[:, 1:] = torch.cumsum(doc_starts.to(torch.int32), dim=1)
-                same_doc = doc_ids.unsqueeze(2) == doc_ids.unsqueeze(1)  # (B, S, S)
-                causal = torch.tril(
-                    torch.ones(seqlen, seqlen, dtype=torch.bool, device=positions.device)
-                )
-                attention_masks = (same_doc & causal).unsqueeze(1)  # (B, 1, S, S)
+        # When running with standard ScaledDotProductAttention (attention_masks is None),
+        # keep RoPE positions monotonic (positions=None -> 0..S-1) so PyTorch dispatches
+        # directly to native O(N) FlashAttention / CuDNN SDPA (`is_causal=True`), saving
+        # ~3.1 GiB of VRAM vs materializing a 4D (B, 1, S, S) mask while keeping RoPE
+        # distances strictly consistent with causal attention!
+        rope_positions = positions if attention_masks is not None else None
+
+        x0 = h
+        kv_lat_anchor: torch.Tensor | None = None
 
         # Accumulate moral scores
         moral_scores: list[torch.Tensor] = []
 
-        for layer in self.layers.values():
-            h, moral_score, _adv = layer(h, self.freqs_cis, attention_masks, positions)
+        for layer_idx, layer in enumerate(self.layers.values()):
+            h, moral_score, _adv, kv_lat_out = layer(
+                h,
+                self.freqs_cis,
+                attention_masks,
+                rope_positions,
+                x0=x0 if layer_idx > 0 else None,
+                kv_lat_anchor=kv_lat_anchor,
+            )
+            if layer_idx == 0:
+                kv_lat_anchor = kv_lat_out
             moral_scores.append(moral_score)  # each (B, S, 1)
 
         h = self.norm(h) if self.norm is not None else h
@@ -1179,10 +1255,28 @@ class EleosModel(Decoder):
         if not return_moral_loss:
             return output
 
-        # Moral Variational Free Energy (VFE) auxiliary loss:
-        # Minimizes non-negative KL(q(z|x,delta) || p*(z)) + predictive coding error.
-        # Bounded below by 0.0 at homeostasis (cannot wirehead into negative infinity!).
+        # 1. Moral Variational Free Energy (VFE) auxiliary loss (>= 0, homeostatic)
         all_vfe = torch.cat(moral_scores, dim=-1)  # (B, S, n_layers)
         moral_aux_loss = all_vfe.mean() * self.moral_loss_weight
+
+        # 2. Future Summary Prediction (Soft-MTP lookahead) auxiliary loss:
+        #    Predicts stop-grad future representation h[:, 1:] from h[:, :-1] using
+        #    cosine-distance loss (1 - cos_sim) so h_t plans multi-token trajectories!
+        if self.future_loss_weight > 0.0 and h.shape[1] > 1:
+            h_curr = h[:, :-1, :]
+            h_pred_next = h_curr + self.mtp_fc2(F.silu(self.mtp_fc1(h_curr)))
+            with torch.no_grad():
+                h_target_next = h[:, 1:, :].detach()
+            cos_sim = F.cosine_similarity(
+                h_pred_next.float(), h_target_next.float(), dim=-1, eps=1e-6
+            )
+            # Mask out cross-document boundary transitions when positions reset to 0
+            if positions is not None and positions.shape == tokens.shape:
+                same_doc_next = (positions[:, 1:] > 0).float()
+                denom = same_doc_next.sum().clamp(min=1.0)
+                future_loss = ((1.0 - cos_sim) * same_doc_next).sum() / denom
+            else:
+                future_loss = (1.0 - cos_sim).mean()
+            moral_aux_loss = moral_aux_loss + self.future_loss_weight * future_loss
 
         return output, moral_aux_loss

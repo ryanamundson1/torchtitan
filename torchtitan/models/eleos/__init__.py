@@ -963,8 +963,14 @@ def eleos_loss_fn(
     if isinstance(pred, tuple):
         moral_aux_loss = pred[1]
         local_valid_tokens = valid_mask.sum()
-        return ce_loss_sum + z_loss_sum + moral_aux_loss * local_valid_tokens
-    return ce_loss_sum + z_loss_sum
+        aux_total = z_loss_sum + moral_aux_loss * local_valid_tokens
+        # Straight-through auxiliary loss: applies 100% of VFE + Future-Summary + Z-loss
+        # gradients during backward while reporting pure, uninflated Next-Token
+        # Cross-Entropy in forward metrics logging!
+        return ce_loss_sum + (aux_total - aux_total.detach())
+    if isinstance(z_loss_sum, torch.Tensor):
+        return ce_loss_sum + (z_loss_sum - z_loss_sum.detach())
+    return ce_loss_sum
 
 
 def build_eleos_loss_fn(compile_config: CompileConfig, **kwargs):

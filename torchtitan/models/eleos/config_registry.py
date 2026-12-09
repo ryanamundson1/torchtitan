@@ -75,12 +75,20 @@ def eleos_debugmodel_flex_attn() -> Trainer.Config:
 
 
 _ELEOS_PARAM_GROUPS = [
-    # Exclude norms, biases, scalar attention scales, Active Inference priors/gains,
-    # and token embeddings from weight decay (match norm./_norm./_norm_ so normative_proj
-    # linear weights still receive standard weight decay).
+    # 1. Exclude norms, biases, scalar attention/residual gates, Active Inference priors,
+    #    and token embeddings from weight decay AND from Muon orthogonalization.
     ParamGroupConfig(
-        pattern=r"(\.bias$|\bnorm\.|_norm\.|_norm_|attn_log_scale|moral_prior_|efe_surprise_gain|tok_embeddings)",
+        pattern=r"(\.bias$|\bnorm\.|_norm\.|_norm_|attn_log_scale|v_resid_lambda|x0_skip_lambda|moral_prior_|efe_surprise_gain|tok_embeddings)",
         weight_decay_multiplier=0.0,
+        use_muon=False,
+    ),
+    # 2. Keep vocabulary output head on AdamW (with standard weight decay) per
+    #    Moonlight / Muon scaling best practices; all internal 2D/3D hidden matrices
+    #    default to orthogonalized Muon updates!
+    ParamGroupConfig(
+        pattern=r"(^output\.|\.output\.)",
+        weight_decay_multiplier=1.0,
+        use_muon=False,
     ),
 ]
 
@@ -88,17 +96,19 @@ _ELEOS_PARAM_GROUPS = [
 def eleos_small() -> Trainer.Config:
     """Small scale training config (~420M params, 24 layers, tied embeddings).
 
-    Uses modern SLM training best practices (SmolLM2/3, Phi-3, Qwen3, OLMoE):
-    - Shuffled FineWeb-Edu + Cosmopedia-v2 textbook curriculum mix (`slm_edu_mix`)
-    - Stable peak LR (4e-4) + smooth cosine decay (`decay_ratio=0.5`) and tighter
-      gradient clipping (`max_norm=0.5`) to settle into low-loss basins without spikes
-    - Zero weight decay on norms, biases, priors, and embeddings
+    Uses 2025/2026 SLM training best practices (Qwen3, SmolLM3, Moonlight Muon):
+    - Standard Eleos interleaved mix (`eleos_standard_mix`: 50% FineWeb-Edu,
+      40% Cosmopedia-v2 textbooks, 10% Moral Pretrain wisdom & ethical stories)
+    - Hybrid Muon + AdamW optimizer (`name="Muon"`) for ~2x per-token sample efficiency
+      on all internal 2D/3D attention & MoE matrices
+    - Smooth cosine cooldown (`lr=4e-4`, `decay_ratio=0.5`, `max_norm=0.5`)
     """
     return Trainer.Config(
         hf_assets_path="./assets/hf/eleos-tokenizer",
         model_spec=model_registry("small"),
-        dataloader=HuggingFaceTextDataLoader.Config(dataset="slm_edu_mix"),
+        dataloader=HuggingFaceTextDataLoader.Config(dataset="eleos_standard_mix"),
         optimizer=OptimizersContainer.Config(
+            name="Muon",
             lr=4e-4,
             weight_decay=0.1,
             param_groups=_ELEOS_PARAM_GROUPS,
