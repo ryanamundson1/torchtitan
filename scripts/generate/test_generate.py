@@ -13,6 +13,7 @@ from pathlib import Path
 
 import torch
 import torch.distributed.checkpoint as dcp
+from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
 import torch.nn as nn
 from torch.distributed import DeviceMesh
 from torch.distributed.elastic.multiprocessing.errors import record
@@ -160,20 +161,31 @@ def test_generate(
         distinct_seed_mesh_dims=["pp"],
     )
 
-    # materalize model
-    model.to_empty(device=device_type)
-    if not checkpoint_path:
-        with torch.no_grad():
-            model.init_weights()
+    # materialize model & always initialize buffers (e.g. RoPE freqs_cis) and
+    # default weights first so non-persistent buffers and any newly added
+    # hot-loadable modules start cleanly initialized rather than uninitialized!
+    model.to_empty(device=device)
+    with torch.no_grad():
+        model.init_weights(buffer_device=device)
     model.eval()
 
-    state_dict = model.state_dict()
-
-    # Checkpoint Loading
-    begin = time.monotonic()
-    logger.info(f"Loading chkpt at: {checkpoint_path}")
-    dcp.load(state_dict, checkpoint_id=checkpoint_path)
-    logger.info(f"Finished loading chkpt in {time.monotonic() - begin:.2f} seconds.")
+    if checkpoint_path:
+        state_dict = model.state_dict()
+        begin = time.monotonic()
+        logger.info(f"Loading chkpt at: {checkpoint_path}")
+        no_dist = not torch.distributed.is_initialized() or world_size == 1
+        dcp.load(
+            state_dict,
+            checkpoint_id=checkpoint_path,
+            no_dist=no_dist,
+            planner=DefaultLoadPlanner(allow_partial_load=True),
+        )
+        model.load_state_dict(state_dict, strict=False)
+        if getattr(model, "enable_weight_tying", False):
+            model.tok_embeddings.weight = model.output.weight
+        logger.info(
+            f"Finished loading chkpt in {time.monotonic() - begin:.2f} seconds."
+        )
 
     device_mem_stats = device_memory_monitor.get_peak_stats()
     logger.info(
@@ -191,7 +203,7 @@ def test_generate(
             .view(1, -1)
             .repeat(batch_size, 1)
         )
-    ).to(device_type)
+    ).to(device)
 
     device_memory_monitor.reset_peak_stats()
 

@@ -637,42 +637,34 @@ class DualHemisphereAttention(BaseAttention):
         # ---- Full Per-Head QK-Norm (Qwen3 / Gemma 3 style, hot-loadable) ----
         # Normalizes RoPE query/key projections and decompressed per-head k_nope
         # so semantic (nope) and positional (rope) sub-vectors have balanced scale.
-        self.q_pe_norm_logical = RMSNorm(
-            RMSNorm.Config(
-                normalized_shape=self.qk_rope_head_dim,
-                param_init={"weight": nn.init.ones_},
-            )
-        )
-        self.q_pe_norm_gen = RMSNorm(
-            RMSNorm.Config(
-                normalized_shape=self.qk_rope_head_dim,
-                param_init={"weight": nn.init.ones_},
-            )
-        )
-        self.k_pe_norm = RMSNorm(
-            RMSNorm.Config(
-                normalized_shape=self.qk_rope_head_dim,
-                param_init={"weight": nn.init.ones_},
-            )
-        )
-        self.k_nope_norm_logical = RMSNorm(
-            RMSNorm.Config(
-                normalized_shape=self.qk_nope_head_dim_logical,
-                param_init={"weight": nn.init.ones_},
-            )
-        )
-        self.k_nope_norm_gen = RMSNorm(
-            RMSNorm.Config(
-                normalized_shape=self.qk_nope_head_dim_gen,
-                param_init={"weight": nn.init.ones_},
-            )
-        )
+        self.q_pe_norm_logical = RMSNorm.Config(
+            normalized_shape=self.qk_rope_head_dim,
+            param_init={"weight": nn.init.ones_},
+        ).build()
+        self.q_pe_norm_gen = RMSNorm.Config(
+            normalized_shape=self.qk_rope_head_dim,
+            param_init={"weight": nn.init.ones_},
+        ).build()
+        self.k_pe_norm = RMSNorm.Config(
+            normalized_shape=self.qk_rope_head_dim,
+            param_init={"weight": nn.init.ones_},
+        ).build()
+        self.k_nope_norm_logical = RMSNorm.Config(
+            normalized_shape=self.qk_nope_head_dim_logical,
+            param_init={"weight": nn.init.ones_},
+        ).build()
+        self.k_nope_norm_gen = RMSNorm.Config(
+            normalized_shape=self.qk_nope_head_dim_gen,
+            param_init={"weight": nn.init.ones_},
+        ).build()
 
-        # ---- Value Residual Gates (ResFormer / modded-nanogpt, zero-init) ----
-        # Mixes Layer 0's shared KV latent anchor into deeper layers:
-        # kv_lat' = kv_lat + tanh(v_resid_lambda) * kv_lat_anchor
-        # Zero-initialized so hot-loaded checkpoints start identical at step 0!
+        # ---- Value Residual & Hot-Load QK-Norm Gates (zero-init) ----
+        # v_resid_lambda: mixes Layer 0's shared KV latent anchor into deeper layers.
+        # qk_norm_lambda: smoothly blends newly added q_pe / k_pe / k_nope RMSNorms
+        # from 0.0 (100% exact checkpoint behavior on step-19750 generation & resume!)
+        # into full per-head QK-Norm during continued training without shocking logits.
         self.v_resid_lambda = nn.Parameter(torch.zeros(1))
+        self.qk_norm_lambda = nn.Parameter(torch.zeros(1))
 
         # ---- Output projections ----
         self.wo_logical = config.wo_logical.build()
@@ -726,6 +718,7 @@ class DualHemisphereAttention(BaseAttention):
         nn.init.zeros_(self.logical_attn_log_scale)
         nn.init.zeros_(self.gen_attn_log_scale)
         nn.init.zeros_(self.v_resid_lambda)
+        nn.init.zeros_(self.qk_norm_lambda)
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -767,8 +760,9 @@ class DualHemisphereAttention(BaseAttention):
         """
         kv = self.wkv_a(x)
         kv_lat, k_pe = torch.split(kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-        # Normalize k_pe prior to RoPE so positional keys match normalized query scale
-        k_pe = self.k_pe_norm(k_pe)
+        norm_mix = torch.tanh(self.qk_norm_lambda).to(x.dtype)
+        # Smoothly gated k_pe QK-Norm (exact identity when qk_norm_lambda == 0)
+        k_pe = k_pe + norm_mix * (self.k_pe_norm(k_pe) - k_pe)
         # k_pe: (B, S, rope_dim) → unsqueeze head dim for RoPE → (B, S, 1, rope_dim)
         k_pe = apply_rotary_emb_single_complex(k_pe.unsqueeze(2), freqs_cis, positions)
 
@@ -800,7 +794,9 @@ class DualHemisphereAttention(BaseAttention):
         k_nope_log, v_log = torch.split(
             kv_lat_log, [self.qk_nope_head_dim_logical, self.v_head_dim_logical], dim=-1
         )
-        k_nope_log = self.k_nope_norm_logical(k_nope_log)
+        k_nope_log = k_nope_log + norm_mix * (
+            self.k_nope_norm_logical(k_nope_log) - k_nope_log
+        )
         k_log = torch.cat(
             [k_nope_log, k_pe.expand(-1, -1, self.n_logical_heads, -1)], dim=-1
         )
@@ -813,7 +809,9 @@ class DualHemisphereAttention(BaseAttention):
         k_nope_gen, v_gen = torch.split(
             kv_lat_gen, [self.qk_nope_head_dim_gen, self.v_head_dim_gen], dim=-1
         )
-        k_nope_gen = self.k_nope_norm_gen(k_nope_gen)
+        k_nope_gen = k_nope_gen + norm_mix * (
+            self.k_nope_norm_gen(k_nope_gen) - k_nope_gen
+        )
         k_gen = torch.cat(
             [k_nope_gen, k_pe.expand(-1, -1, self.n_gen_heads, -1)], dim=-1
         )
@@ -868,7 +866,8 @@ class DualHemisphereAttention(BaseAttention):
             q_norm = self.q_norm_logical if is_logical else self.q_norm_gen
             q_nope = q_norm(q_nope)
         q_pe_norm = self.q_pe_norm_logical if is_logical else self.q_pe_norm_gen
-        q_pe = q_pe_norm(q_pe)
+        norm_mix = torch.tanh(self.qk_norm_lambda).to(q_pe.dtype)
+        q_pe = q_pe + norm_mix * (q_pe_norm(q_pe) - q_pe)
         q_pe = apply_rotary_emb_single_complex(q_pe, freqs_cis, positions)
         q = torch.cat([q_nope, q_pe], dim=-1)
 
@@ -1182,6 +1181,15 @@ class EleosModel(Decoder):
             torch.zeros(1, dtype=torch.float32),
             persistent=False,
         )
+
+    def _init_self_buffers(self, *, buffer_device: torch.device | None = None) -> None:
+        super()._init_self_buffers(buffer_device=buffer_device)
+        if buffer_device is not None:
+            self._moral_score_accum = torch.zeros(
+                1, dtype=torch.float32, device=buffer_device
+            )
+        else:
+            nn.init.zeros_(self._moral_score_accum)
 
     def init_states(
         self,

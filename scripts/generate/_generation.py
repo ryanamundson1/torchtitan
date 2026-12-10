@@ -38,7 +38,10 @@ def generate_next_token(
     top_k: int | None = None,
     rng: torch.Generator | None = None,
 ) -> torch.Tensor:
-    output = model(x)  # (B, T, vocab_size) or ((B, T, vocab_size), moral_loss)
+    if getattr(model, "moral_loss_weight", None) is not None:
+        output = model(x, return_moral_loss=False)
+    else:
+        output = model(x)
     # Handle models that return (logits, aux_loss) tuples (e.g., EleosModel)
     if isinstance(output, tuple):
         output = output[0]

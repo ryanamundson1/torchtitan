@@ -78,7 +78,7 @@ _ELEOS_PARAM_GROUPS = [
     # 1. Exclude norms, biases, scalar attention/residual gates, Active Inference priors,
     #    and token embeddings from weight decay AND from Muon orthogonalization.
     ParamGroupConfig(
-        pattern=r"(\.bias$|\bnorm\.|_norm\.|_norm_|attn_log_scale|v_resid_lambda|x0_skip_lambda|moral_prior_|efe_surprise_gain|tok_embeddings)",
+        pattern=r"(\.bias$|\bnorm\.|_norm\.|_norm_|attn_log_scale|v_resid_lambda|qk_norm_lambda|x0_skip_lambda|moral_prior_|efe_surprise_gain|tok_embeddings)",
         weight_decay_multiplier=0.0,
         use_muon=False,
     ),
