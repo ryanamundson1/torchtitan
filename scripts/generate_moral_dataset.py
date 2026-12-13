@@ -514,7 +514,18 @@ def load_ethics_dataset() -> Iterator[MoralSample]:
     try:
         from datasets import load_dataset
         print("  Loading hendrycks/ethics...")
-        ethics = load_dataset("hendrycks/ethics", "commonsense", split="train", trust_remote_code=True)
+        ethics = None
+        for kwargs in (
+            {"name": "commonsense", "revision": "refs/convert/parquet"},
+            {"name": "commonsense"},
+        ):
+            try:
+                ethics = load_dataset("hendrycks/ethics", split="train", **kwargs)
+                break
+            except Exception:
+                continue
+        if ethics is None:
+            raise RuntimeError("No compatible Parquet split found for hendrycks/ethics")
         for row in ethics:
             label = "right" if row["label"] == 0 else "wrong"
             yield MoralSample(
@@ -532,11 +543,30 @@ def load_moral_stories_dataset() -> Iterator[MoralSample]:
     try:
         from datasets import load_dataset
         print("  Loading demelin/moral_stories...")
-        stories = load_dataset("demelin/moral_stories", "full", split="train")
+        stories = None
+        for kwargs in (
+            {"name": "full", "revision": "refs/convert/parquet"},
+            {"name": "cls-action+norm-minimal_pairs"},
+        ):
+            try:
+                stories = load_dataset("demelin/moral_stories", split="train", **kwargs)
+                break
+            except Exception:
+                continue
+        if stories is None:
+            raise RuntimeError("No compatible Parquet split found for demelin/moral_stories")
         for row in stories:
             if row.get("norm") and row.get("situation"):
+                action_detail = ""
+                if "moral_action" in row:
+                    action_detail = (
+                        f"\nMoral Action: {row['moral_action']} "
+                        f"({row.get('moral_consequence', '')})"
+                    )
+                elif "action" in row and int(row.get("label", 1)) == 1:
+                    action_detail = f"\nMoral Action: {row['action']}"
                 yield MoralSample(
-                    text=f"Norm: {row['norm']}\nSituation: {row['situation']}",
+                    text=f"Norm: {row['norm']}\nSituation: {row['situation']}{action_detail}",
                     source="Moral Stories (Emelin et al.)",
                     framework="Social Norms / Consequentialism",
                     principle=row["norm"],

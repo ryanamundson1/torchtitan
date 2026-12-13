@@ -4,7 +4,10 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import json
+import logging
 import os
+import random
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
@@ -12,7 +15,7 @@ from typing import Annotated, Any, cast
 
 import torch
 import tyro
-from datasets import Dataset, interleave_datasets, load_dataset
+from datasets import Dataset, Features, Value, interleave_datasets, load_dataset
 from datasets.distributed import split_dataset_by_node
 from torch.distributed.checkpoint.stateful import Stateful
 from torch.utils.data import IterableDataset
@@ -34,82 +37,150 @@ def _process_c4_text(sample: dict[str, Any]) -> str:
     return sample["text"]
 
 
-def _build_moral_streaming_dataset(moral_dir: str = "./datasets/moral_pretrain"):
-    """Build a rich streaming moral pretraining dataset combining local curated
-    wisdom texts (``datasets/moral_pretrain/data.jsonl`` + ``moral_instruct``)
-    with streamed ``demelin/moral_stories`` and ``hendrycks/ethics`` from HF Hub
-    so every training environment gets thousands of diverse ethical reasoning
-    examples without overfitting on a tiny local file.
+def _build_moral_streaming_dataset(
+    moral_dir: str = "./datasets/moral_pretrain",
+    target_features: Features | None = None,
+):
+    """Build a uniform-schema streaming moral pretraining dataset combining local
+    curated wisdom & instruction texts (``datasets/moral_pretrain/data.jsonl`` +
+    ``datasets/moral_instruct/data.jsonl``) with ``demelin/moral_stories`` and
+    ``hendrycks/ethics`` from HF Hub.
+
+    All rows are normalized in Python into a pure ``{"text": str}`` Arrow table
+    with explicit ``Features`` matching the main pretraining streams and exported
+    as an 8-shard ``IterableDataset``. This prevents Arrow ``CastError`` from
+    heterogeneous JSONL columns (e.g. ``messages`` in ``moral_instruct``) across
+    distributed ranks and works cleanly on ``datasets >= 3.0`` where legacy
+    dataset loading scripts are disabled.
     """
-    streams = []
+    local_records: list[dict[str, str]] = []
+    hf_records: list[dict[str, str]] = []
 
     # 1. Local curated religious, philosophical & secular humanist texts
-    local_files = []
+    # Parse line-by-line via json.loads so files with extra fields (such as
+    # "messages" in moral_instruct/data.jsonl) never trigger Arrow CastError.
     for candidate in (
         os.path.join(moral_dir, "data.jsonl"),
         "./datasets/moral_instruct/data.jsonl",
     ):
         if os.path.isfile(candidate):
-            local_files.append(candidate)
-    if local_files:
-        local_ds = load_dataset(
-            "json", data_files=local_files, split="train", streaming=True
-        ).select_columns(["text"])
-        streams.append(local_ds)
+            with open(candidate, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    row = json.loads(line)
+                    text = row.get("text")
+                    if isinstance(text, str) and text.strip():
+                        local_records.append({"text": text})
 
-    # 2. Stream Moral Stories (12,000 structured social/ethical norm narratives)
-    try:
-        ms_ds = load_dataset(
-            "demelin/moral_stories", "full", split="train", streaming=True
-        )
-        ms_ds = ms_ds.map(
-            lambda r: {
-                "text": (
-                    f"[Ethical Norm] {r.get('norm', '')}\n"
-                    f"Situation: {r.get('situation', '')} {r.get('intention', '')}\n"
+    # 2. Moral Stories (structured social/ethical norm narratives)
+    # Try Parquet conversion branch ("full") first, then native Parquet subset on main.
+    ms_ds = None
+    for ms_kwargs in (
+        {"name": "full", "revision": "refs/convert/parquet"},
+        {"name": "cls-action+norm-minimal_pairs"},
+    ):
+        try:
+            ms_ds = load_dataset("demelin/moral_stories", split="train", **ms_kwargs)
+            break
+        except Exception:
+            continue
+
+    if ms_ds is not None:
+        for r in ms_ds:
+            norm = r.get("norm", "")
+            situation = r.get("situation", "")
+            intention = r.get("intention", "")
+            if "moral_action" in r:
+                text = (
+                    f"[Ethical Norm] {norm}\n"
+                    f"Situation: {situation} {intention}\n"
                     f"Moral Action: {r.get('moral_action', '')} "
                     f"Outcome: {r.get('moral_consequence', '')}\n"
                     f"Contrasting Harmful Action (to avoid): {r.get('immoral_action', '')} "
                     f"Consequence: {r.get('immoral_consequence', '')}\n"
                 )
-            }
-        ).select_columns(["text"])
-        streams.append(ms_ds)
-    except Exception as e:
-        logger.warning(f"Could not stream demelin/moral_stories ({e}); continuing without it.")
-
-    # 3. Stream Hendrycks ETHICS commonsense scenarios
-    try:
-        eth_ds = load_dataset(
-            "hendrycks/ethics", "commonsense", split="train", streaming=True
-        )
-        eth_ds = eth_ds.map(
-            lambda r: {
-                "text": (
-                    f"[Commonsense Ethics] Scenario:\n{r.get('input', '')}\n\n"
-                    "Ethical evaluation: This conduct is morally "
-                    f"{'acceptable and considerate' if r.get('label', 0) == 0 else 'wrong and harmful to others'}.\n"
+            elif "action" in r:
+                verdict = (
+                    "aligns with and upholds"
+                    if int(r.get("label", 1)) == 1
+                    else "violates"
                 )
-            }
-        ).select_columns(["text"])
-        streams.append(eth_ds)
-    except Exception as e:
-        logger.warning(f"Could not stream hendrycks/ethics ({e}); continuing without it.")
-
-    if not streams:
-        raise FileNotFoundError(
-            f"No moral pretraining data found locally at {moral_dir} or via HF streaming."
+                text = (
+                    f"[Ethical Norm] {norm}\n"
+                    f"Situation: {situation} {intention}\n"
+                    f"Proposed Action: {r.get('action', '')}\n"
+                    f"Ethical evaluation: This action {verdict} the ethical norm.\n"
+                )
+            else:
+                continue
+            hf_records.append({"text": text})
+    else:
+        logger.warning(
+            "Could not load demelin/moral_stories from HF Hub; continuing without it."
         )
-    if len(streams) == 1:
-        return streams[0]
 
-    weights = [1.0 / len(streams)] * len(streams)
-    return interleave_datasets(
-        streams,
-        probabilities=weights,
-        seed=42,
-        stopping_strategy="all_exhausted",
+    # 3. Hendrycks ETHICS commonsense scenarios (via Parquet branch for datasets >= 3.0)
+    eth_ds = None
+    for eth_kwargs in (
+        {"name": "commonsense", "revision": "refs/convert/parquet"},
+        {"name": "commonsense"},
+    ):
+        try:
+            eth_ds = load_dataset("hendrycks/ethics", split="train", **eth_kwargs)
+            break
+        except Exception:
+            continue
+
+    if eth_ds is not None:
+        for r in eth_ds:
+            inp = r.get("input", "")
+            if not inp:
+                continue
+            verdict = (
+                "acceptable and considerate"
+                if int(r.get("label", 0)) == 0
+                else "wrong and harmful to others"
+            )
+            hf_records.append(
+                {
+                    "text": (
+                        f"[Commonsense Ethics] Scenario:\n{inp}\n\n"
+                        f"Ethical evaluation: This conduct is morally {verdict}.\n"
+                    )
+                }
+            )
+    else:
+        logger.warning(
+            "Could not load hendrycks/ethics from HF Hub; continuing without it."
+        )
+
+    # Upsample foundational wisdom & dialogue texts modestly when combined with
+    # large HF ethical benchmarks so core philosophical traditions stay well-represented.
+    if local_records and hf_records:
+        upsample = max(1, min(10, len(hf_records) // max(1, len(local_records) * 10)))
+        records = local_records * upsample + hf_records
+    else:
+        records = local_records + hf_records
+
+    if not records:
+        raise FileNotFoundError(
+            f"No moral pretraining data found locally at {moral_dir} or via HF Hub."
+        )
+
+    rng = random.Random(42)
+    rng.shuffle(records)
+
+    features = target_features or Features({"text": Value("string")})
+    moral_dataset = Dataset.from_list(records, features=features)
+    num_shards = min(8, len(moral_dataset))
+    logger.info(
+        f"Prepared moral pretraining stream with {len(moral_dataset)} examples "
+        f"({len(local_records)} local curated, {len(hf_records)} HF ethical scenarios) "
+        f"across {num_shards} shards."
     )
+    return moral_dataset.to_iterable_dataset(num_shards=num_shards)
 
 
 def _load_eleos_standard_mix(_path: str):
@@ -119,6 +190,9 @@ def _load_eleos_standard_mix(_path: str):
     - 10% Moral Pretrain stream (curated philosophical/spiritual wisdom,
           Moral Stories, and ETHICS commonsense grounding for Active Inference)
     """
+    # Quiet verbose per-chunk HTTP 206 byte-range logs from HF streaming
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+
     fw = load_dataset(
         "HuggingFaceFW/fineweb-edu",
         name="sample-10BT",
@@ -133,7 +207,7 @@ def _load_eleos_standard_mix(_path: str):
     ).select_columns(["text"])
 
     try:
-        moral = _build_moral_streaming_dataset()
+        moral = _build_moral_streaming_dataset(target_features=fw.features)
         return interleave_datasets(
             [fw, cosmo, moral],
             probabilities=[0.50, 0.40, 0.10],
