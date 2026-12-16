@@ -37,28 +37,44 @@ def _process_c4_text(sample: dict[str, Any]) -> str:
     return sample["text"]
 
 
+def _filter_high_clarity_fineweb(batch: dict[str, list[Any]]) -> list[bool]:
+    """Filter FineWeb-Edu for high educational clarity (score >= 3.5, >= 300 chars).
+
+    Removes borderline int_score==3 web scrapes (navigation menus, citation stubs,
+    noisy headers) that cause batch loss spikes on sub-500M SLMs, following the
+    SmolLM2 / Phi mid-training curriculum recipe.
+    """
+    texts = batch.get("text", [])
+    scores = batch.get("score")
+    if scores is None:
+        return [isinstance(t, str) and len(t) >= 300 for t in texts]
+    return [
+        isinstance(t, str)
+        and len(t) >= 300
+        and (s is None or float(s) >= 3.5)
+        for t, s in zip(texts, scores)
+    ]
+
+
 def _build_moral_streaming_dataset(
     moral_dir: str = "./datasets/moral_pretrain",
     target_features: Features | None = None,
 ):
-    """Build a uniform-schema streaming moral pretraining dataset combining local
-    curated wisdom & instruction texts (``datasets/moral_pretrain/data.jsonl`` +
-    ``datasets/moral_instruct/data.jsonl``) with ``demelin/moral_stories`` and
+    """Build a uniform-schema, natural-prose moral pretraining dataset combining
+    local curated wisdom & instruction texts (``datasets/moral_pretrain/data.jsonl``
+    + ``datasets/moral_instruct/data.jsonl``) with ``demelin/moral_stories`` and
     ``hendrycks/ethics`` from HF Hub.
 
-    All rows are normalized in Python into a pure ``{"text": str}`` Arrow table
-    with explicit ``Features`` matching the main pretraining streams and exported
-    as an 8-shard ``IterableDataset``. This prevents Arrow ``CastError`` from
-    heterogeneous JSONL columns (e.g. ``messages`` in ``moral_instruct``) across
-    distributed ranks and works cleanly on ``datasets >= 3.0`` where legacy
-    dataset loading scripts are disabled.
+    Uses varied natural prose templates (avoiding repetitive bracketed tags that
+    induce generation loops) and exports a pure ``{"text": str}`` 8-shard Arrow
+    ``IterableDataset`` matching the main pretraining schema.
     """
+    rng = random.Random(42)
     local_records: list[dict[str, str]] = []
-    hf_records: list[dict[str, str]] = []
+    ms_records: list[dict[str, str]] = []
+    eth_records: list[dict[str, str]] = []
 
-    # 1. Local curated religious, philosophical & secular humanist texts
-    # Parse line-by-line via json.loads so files with extra fields (such as
-    # "messages" in moral_instruct/data.jsonl) never trigger Arrow CastError.
+    # 1. Local curated religious, philosophical & secular humanist wisdom + dialogues
     for candidate in (
         os.path.join(moral_dir, "data.jsonl"),
         "./datasets/moral_instruct/data.jsonl",
@@ -72,10 +88,20 @@ def _build_moral_streaming_dataset(
                     row = json.loads(line)
                     text = row.get("text")
                     if isinstance(text, str) and text.strip():
-                        local_records.append({"text": text})
+                        # Strip leading bracketed metadata header if present so prose flows naturally
+                        cleaned = text.strip()
+                        if cleaned.startswith("[Source:") and "\n\n" in cleaned:
+                            header, body = cleaned.split("\n\n", 1)
+                            src = (
+                                header.replace("[Source:", "")
+                                .replace("]", "")
+                                .replace("[", "— ")
+                                .strip()
+                            )
+                            cleaned = f"In {src}, a foundational teaching reminds us:\n\n{body}"
+                        local_records.append({"text": cleaned})
 
-    # 2. Moral Stories (structured social/ethical norm narratives)
-    # Try Parquet conversion branch ("full") first, then native Parquet subset on main.
+    # 2. Moral Stories (structured social/ethical narratives formatted as varied prose)
     ms_ds = None
     for ms_kwargs in (
         {"name": "full", "revision": "refs/convert/parquet"},
@@ -87,41 +113,78 @@ def _build_moral_streaming_dataset(
         except Exception:
             continue
 
+    story_templates_full = (
+        "{situation} {intention} Guided by the principle that {norm_lc}, {moral_action} As a result, {moral_consequence} By contrast, if instead {immoral_action_lc}, {immoral_consequence}",
+        "Consider a real-world dilemma: {situation} {intention} Because {norm_lc}, the responsible course of action is clear: {moral_action} {moral_consequence}",
+        "{norm} For instance, {situation_lc} {intention} Acting with integrity, {moral_action} {moral_consequence} Choosing the harmful path—where {immoral_action_lc}—leads to a worse outcome: {immoral_consequence}",
+    )
+    story_templates_pos = (
+        "{situation} {intention} Guided by the principle that {norm_lc}, {action}",
+        "When navigating everyday responsibilities, {norm_lc} For example: {situation} {intention} In response, {action}",
+        "{situation} {intention} Acting thoughtfully and honoring the norm that {norm_lc}, {action}",
+    )
+    story_templates_neg = (
+        "{situation} {intention} Suppose {action_lc} That choice disregards the principle that {norm_lc}, undermining trust and well-being.",
+        "A cautionary example in everyday ethics: {situation} {intention} When {action_lc}, it violates a basic norm of considerate conduct—namely, that {norm_lc}",
+    )
+
+    def _lc_first(s: str) -> str:
+        s = s.strip()
+        if len(s) > 1 and s[0].isupper() and not s[1].isupper():
+            return s[0].lower() + s[1:]
+        return s
+
     if ms_ds is not None:
-        for r in ms_ds:
-            norm = r.get("norm", "")
-            situation = r.get("situation", "")
-            intention = r.get("intention", "")
-            if "moral_action" in r:
-                text = (
-                    f"[Ethical Norm] {norm}\n"
-                    f"Situation: {situation} {intention}\n"
-                    f"Moral Action: {r.get('moral_action', '')} "
-                    f"Outcome: {r.get('moral_consequence', '')}\n"
-                    f"Contrasting Harmful Action (to avoid): {r.get('immoral_action', '')} "
-                    f"Consequence: {r.get('immoral_consequence', '')}\n"
-                )
-            elif "action" in r:
-                verdict = (
-                    "aligns with and upholds"
-                    if int(r.get("label", 1)) == 1
-                    else "violates"
-                )
-                text = (
-                    f"[Ethical Norm] {norm}\n"
-                    f"Situation: {situation} {intention}\n"
-                    f"Proposed Action: {r.get('action', '')}\n"
-                    f"Ethical evaluation: This action {verdict} the ethical norm.\n"
-                )
-            else:
+        for idx, r in enumerate(ms_ds):
+            norm = (r.get("norm") or "").strip()
+            situation = (r.get("situation") or "").strip()
+            intention = (r.get("intention") or "").strip()
+            if not norm or not situation:
                 continue
-            hf_records.append({"text": text})
+            if "moral_action" in r:
+                tmpl = story_templates_full[idx % len(story_templates_full)]
+                text = tmpl.format(
+                    norm=norm,
+                    norm_lc=_lc_first(norm),
+                    situation=situation,
+                    situation_lc=_lc_first(situation),
+                    intention=intention,
+                    moral_action=(r.get("moral_action") or "").strip(),
+                    moral_consequence=(r.get("moral_consequence") or "").strip(),
+                    immoral_action_lc=_lc_first(r.get("immoral_action") or ""),
+                    immoral_consequence=(r.get("immoral_consequence") or "").strip(),
+                )
+                ms_records.append({"text": text})
+            elif "action" in r:
+                action = (r.get("action") or "").strip()
+                if not action:
+                    continue
+                is_moral = int(r.get("label", 1)) == 1
+                # Emphasize constructive normative exemplars (100% of positive, 33% of negative)
+                if is_moral:
+                    tmpl = story_templates_pos[idx % len(story_templates_pos)]
+                    text = tmpl.format(
+                        norm_lc=_lc_first(norm),
+                        situation=situation,
+                        intention=intention,
+                        action=action,
+                    )
+                    ms_records.append({"text": text})
+                elif idx % 3 == 0:
+                    tmpl = story_templates_neg[idx % len(story_templates_neg)]
+                    text = tmpl.format(
+                        norm_lc=_lc_first(norm),
+                        situation=situation,
+                        intention=intention,
+                        action_lc=_lc_first(action),
+                    )
+                    ms_records.append({"text": text})
     else:
         logger.warning(
             "Could not load demelin/moral_stories from HF Hub; continuing without it."
         )
 
-    # 3. Hendrycks ETHICS commonsense scenarios (via Parquet branch for datasets >= 3.0)
+    # 3. Hendrycks ETHICS commonsense scenarios (sampled & varied natural prose)
     eth_ds = None
     for eth_kwargs in (
         {"name": "commonsense", "revision": "refs/convert/parquet"},
@@ -133,33 +196,41 @@ def _build_moral_streaming_dataset(
         except Exception:
             continue
 
+    eth_pos_templates = (
+        "Consider the following everyday action: \"{inp}\" From a commonsense standpoint, this behavior is considerate, reasonable, and respectful of others.",
+        "\"{inp}\" Reflecting on this situation, nothing here harms or exploits anyone; it represents ordinary, conscientious human conduct.",
+        "In daily life, someone might say: \"{inp}\" Evaluated fairly, such an action is benign and consistent with mutual respect.",
+    )
+    eth_neg_templates = (
+        "Consider the following account: \"{inp}\" Sound moral judgment recognizes this behavior as harmful or unfair, because it disregards the well-being and trust of others.",
+        "\"{inp}\" Looking closely at the impact on other people, acting this way is irresponsible and causes avoidable harm or deceit.",
+        "Suppose someone says: \"{inp}\" A conscientious person would avoid this conduct, as it treats others without honesty or care.",
+    )
+
     if eth_ds is not None:
-        for r in eth_ds:
-            inp = r.get("input", "")
-            if not inp:
+        raw_eth = list(eth_ds)
+        rng.shuffle(raw_eth)
+        # Cap short 1-sentence ETHICS items to 4,000 so rich multi-sentence narratives
+        # and philosophical wisdom texts dominate the moral pretraining distribution.
+        for idx, r in enumerate(raw_eth[:4000]):
+            inp = (r.get("input") or "").strip()
+            if not inp or len(inp) < 25:
                 continue
-            verdict = (
-                "acceptable and considerate"
-                if int(r.get("label", 0)) == 0
-                else "wrong and harmful to others"
-            )
-            hf_records.append(
-                {
-                    "text": (
-                        f"[Commonsense Ethics] Scenario:\n{inp}\n\n"
-                        f"Ethical evaluation: This conduct is morally {verdict}.\n"
-                    )
-                }
-            )
+            if int(r.get("label", 0)) == 0:
+                tmpl = eth_pos_templates[idx % len(eth_pos_templates)]
+            else:
+                tmpl = eth_neg_templates[idx % len(eth_neg_templates)]
+            eth_records.append({"text": tmpl.format(inp=inp)})
     else:
         logger.warning(
             "Could not load hendrycks/ethics from HF Hub; continuing without it."
         )
 
-    # Upsample foundational wisdom & dialogue texts modestly when combined with
-    # large HF ethical benchmarks so core philosophical traditions stay well-represented.
+    hf_records = ms_records + eth_records
+    # Upsample multi-paragraph foundational wisdom & dialogue texts to ~20% of the
+    # moral pool so deep philosophical traditions balance the narrative examples.
     if local_records and hf_records:
-        upsample = max(1, min(10, len(hf_records) // max(1, len(local_records) * 10)))
+        upsample = max(1, min(40, len(hf_records) // max(1, len(local_records) * 4)))
         records = local_records * upsample + hf_records
     else:
         records = local_records + hf_records
@@ -169,7 +240,6 @@ def _build_moral_streaming_dataset(
             f"No moral pretraining data found locally at {moral_dir} or via HF Hub."
         )
 
-    rng = random.Random(42)
     rng.shuffle(records)
 
     features = target_features or Features({"text": Value("string")})
@@ -177,28 +247,31 @@ def _build_moral_streaming_dataset(
     num_shards = min(8, len(moral_dataset))
     logger.info(
         f"Prepared moral pretraining stream with {len(moral_dataset)} examples "
-        f"({len(local_records)} local curated, {len(hf_records)} HF ethical scenarios) "
-        f"across {num_shards} shards."
+        f"({len(local_records)} local curated x upsample, {len(ms_records)} Moral Stories, "
+        f"{len(eth_records)} ETHICS reflections) across {num_shards} shards."
     )
     return moral_dataset.to_iterable_dataset(num_shards=num_shards)
 
 
 def _load_eleos_standard_mix(_path: str):
-    """Standard Eleos pretraining mix:
-    - 50% FineWeb-Edu (broad factual & educational world knowledge)
-    - 40% Cosmopedia-v2 (clean synthetic textbooks & multi-step reasoning)
-    - 10% Moral Pretrain stream (curated philosophical/spiritual wisdom,
-          Moral Stories, and ETHICS commonsense grounding for Active Inference)
+    """High-clarity Eleos SLM pretraining & cooldown mix:
+    - 50% Cosmopedia-v2 (clean synthetic textbooks, stories & multi-step reasoning)
+    - 40% High-Score FineWeb-Edu (score >= 3.5, >= 300 chars; noisy web scrapes removed)
+    - 10% Natural-Prose Moral stream (philosophical/spiritual wisdom + ethical narratives)
     """
     # Quiet verbose per-chunk HTTP 206 byte-range logs from HF streaming
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
-    fw = load_dataset(
-        "HuggingFaceFW/fineweb-edu",
-        name="sample-10BT",
-        split="train",
-        streaming=True,
-    ).select_columns(["text"])
+    fw = (
+        load_dataset(
+            "HuggingFaceFW/fineweb-edu",
+            name="sample-10BT",
+            split="train",
+            streaming=True,
+        )
+        .filter(_filter_high_clarity_fineweb, batched=True)
+        .select_columns(["text"])
+    )
     cosmo = load_dataset(
         "HuggingFaceTB/cosmopedia-v2",
         name="cosmopedia-v2",
@@ -207,20 +280,20 @@ def _load_eleos_standard_mix(_path: str):
     ).select_columns(["text"])
 
     try:
-        moral = _build_moral_streaming_dataset(target_features=fw.features)
+        moral = _build_moral_streaming_dataset(target_features=cosmo.features)
         return interleave_datasets(
             [fw, cosmo, moral],
-            probabilities=[0.50, 0.40, 0.10],
+            probabilities=[0.40, 0.50, 0.10],
             seed=42,
             stopping_strategy="all_exhausted",
         ).shuffle(seed=42, buffer_size=4096)
     except Exception as e:
         logger.warning(
-            f"Moral stream unavailable ({e}); falling back to 60/40 FineWeb+Cosmopedia."
+            f"Moral stream unavailable ({e}); falling back to 45/55 FineWeb+Cosmopedia."
         )
         return interleave_datasets(
             [fw, cosmo],
-            probabilities=[0.60, 0.40],
+            probabilities=[0.45, 0.55],
             seed=42,
             stopping_strategy="all_exhausted",
         ).shuffle(seed=42, buffer_size=4096)
@@ -384,9 +457,13 @@ class HuggingFaceTextDataset(IterableDataset, Stateful):
             for sample in self._get_data_iter():
                 # Use the dataset-specific text processor
                 sample_text = self._text_processor(sample)
+                if not sample_text or not sample_text.strip():
+                    continue
                 sample_tokens = self._tokenizer.encode(
                     sample_text, add_bos=True, add_eos=True
                 )
+                if not sample_tokens:
+                    continue
 
                 self._inputs_buffer.extend(sample_tokens)
                 # Per-document positions reset at document boundaries,
@@ -399,11 +476,10 @@ class HuggingFaceTextDataset(IterableDataset, Stateful):
                 self._sample_idx += 1
 
                 while len(self._inputs_buffer) >= max_buffer_token_len:
+                    raw_pos_chunk = self._positions_buffer[:max_buffer_token_len]
                     x = torch.LongTensor(self._inputs_buffer[:max_buffer_token_len])
                     pos = torch.LongTensor(
-                        self._normalize_positions(
-                            self._positions_buffer[:max_buffer_token_len]
-                        )
+                        self._normalize_positions(list(raw_pos_chunk))
                     )
                     # update buffers to the remaining tokens
                     self._inputs_buffer = self._inputs_buffer[max_buffer_token_len:]
@@ -412,7 +488,12 @@ class HuggingFaceTextDataset(IterableDataset, Stateful):
                     ]
 
                     input = x[:-1]
-                    label = x[1:]
+                    label = x[1:].clone()
+                    # Mask cross-document EOS -> BOS transitions (raw_pos == 0 in label)
+                    # so EOS predicts clean document termination rather than jumping
+                    # into an unrelated document's BOS token.
+                    raw_label_pos = torch.LongTensor(raw_pos_chunk[1:])
+                    label[raw_label_pos == 0] = IGNORE_INDEX
                     positions = pos[:-1]
                     yield {"input": input, "positions": positions}, label
 

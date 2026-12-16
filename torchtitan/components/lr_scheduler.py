@@ -222,13 +222,19 @@ class LRSchedulersContainer(Stateful, Configurable):
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         # Restore only step progression (`last_epoch`) while keeping `base_lrs` and
         # `lr_lambdas` from the current config, then recompute current group LRs so
-        # CLI/config changes to `--optimizer.lr`, `--training.steps`, or `decay_ratio`
-        # immediately take effect upon resuming from a checkpoint!
+        # CLI/config changes to `--optimizer.lr`, `--training.steps`, `decay_ratio`,
+        # or `param_groups` count immediately take effect upon resuming!
         last_epoch = state_dict.get("last_epoch", 0)
         for scheduler in self.schedulers:
             base_lrs = list(scheduler.base_lrs)
-            scheduler.load_state_dict(copy.deepcopy(state_dict))
+            lr_lambdas = list(scheduler.lr_lambdas)
+            sd_copy = copy.deepcopy(state_dict)
+            # Align saved list lengths with current param_groups count before super load
+            sd_copy["lr_lambdas"] = [None] * len(lr_lambdas)
+            sd_copy["base_lrs"] = base_lrs
+            scheduler.load_state_dict(sd_copy)
             scheduler.base_lrs = base_lrs
+            scheduler.lr_lambdas = lr_lambdas
             scheduler.last_epoch = last_epoch
             values = [
                 base_lr * lmbda(scheduler.last_epoch)

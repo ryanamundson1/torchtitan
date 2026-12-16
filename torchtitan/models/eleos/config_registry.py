@@ -75,19 +75,31 @@ def eleos_debugmodel_flex_attn() -> Trainer.Config:
 
 
 _ELEOS_PARAM_GROUPS = [
-    # 1. Exclude norms, biases, scalar attention/residual gates, Active Inference priors,
-    #    and token embeddings from weight decay AND from Muon orthogonalization.
+    # 1. Scalar architectural & routing gates (Value Residual, Per-Head QK-Norm,
+    #    x0 Embedding Skip, attention sharpness, EFE surprise gain): zero-initialized
+    #    for hot-loading, so give them an 8x AdamW LR multiplier (ResFormer /
+    #    modded-nanogpt convention) so they open promptly without weight decay.
     ParamGroupConfig(
-        pattern=r"(\.bias$|\bnorm\.|_norm\.|_norm_|attn_log_scale|v_resid_lambda|qk_norm_lambda|x0_skip_lambda|moral_prior_|efe_surprise_gain|tok_embeddings)",
+        pattern=r"(attn_log_scale|v_resid_lambda|qk_norm_lambda|x0_skip_lambda|efe_surprise_gain)",
+        lr_multiplier=8.0,
         weight_decay_multiplier=0.0,
         use_muon=False,
     ),
-    # 2. Keep vocabulary output head on AdamW (with standard weight decay) per
-    #    Moonlight / Muon scaling best practices; all internal 2D/3D hidden matrices
-    #    default to orthogonalized Muon updates!
+    # 2. Token embeddings & vocabulary output head (tied on eleos_small, untied on
+    #    16B+): keep on AdamW with 1.5x LR multiplier and zero weight decay (Z-loss
+    #    already regularizes logit norm) so the 102.4k vocabulary distribution
+    #    sharpens in lockstep with Muon's orthogonalized hidden matrices.
     ParamGroupConfig(
-        pattern=r"(^output\.|\.output\.)",
-        weight_decay_multiplier=1.0,
+        pattern=r"(tok_embeddings|^output\.|\.output\.)",
+        lr_multiplier=1.5,
+        weight_decay_multiplier=0.0,
+        use_muon=False,
+    ),
+    # 3. Exclude 1D RMSNorms, biases, and Active Inference homeostatic priors from
+    #    weight decay and from Muon orthogonalization.
+    ParamGroupConfig(
+        pattern=r"(\.bias$|\bnorm\.|_norm\.|_norm_|moral_prior_)",
+        weight_decay_multiplier=0.0,
         use_muon=False,
     ),
 ]
@@ -96,12 +108,12 @@ _ELEOS_PARAM_GROUPS = [
 def eleos_small() -> Trainer.Config:
     """Small scale training config (~420M params, 24 layers, tied embeddings).
 
-    Uses 2025/2026 SLM training best practices (Qwen3, SmolLM3, Moonlight Muon):
-    - Standard Eleos interleaved mix (`eleos_standard_mix`: 50% FineWeb-Edu,
-      40% Cosmopedia-v2 textbooks, 10% Moral Pretrain wisdom & ethical stories)
-    - Hybrid Muon + AdamW optimizer (`name="Muon"`) for ~2x per-token sample efficiency
-      on all internal 2D/3D attention & MoE matrices
-    - Smooth cosine cooldown (`lr=4e-4`, `decay_ratio=0.5`, `max_norm=0.5`)
+    Uses 2025/2026 SLM training & WSD cooldown best practices (Qwen3, SmolLM3, Moonlight Muon):
+    - High-clarity Eleos interleaved mix (`eleos_standard_mix`: 50% Cosmopedia-v2 textbooks,
+      40% FineWeb-Edu score>=3.5, 10% natural-prose Moral wisdom & ethical narratives)
+    - Hybrid Muon + AdamW optimizer (`name="Muon"`) with dedicated gate & vocab LR multipliers
+    - Larger 64-sequence global batch (`65,536` tokens/step) + smooth WSD cosine cooldown
+      (`lr=3.5e-4`, `decay_ratio=0.35`, `min_lr_factor=0.05`, `steps=28000`)
     """
     return Trainer.Config(
         hf_assets_path="./assets/hf/eleos-tokenizer",
@@ -109,28 +121,28 @@ def eleos_small() -> Trainer.Config:
         dataloader=HuggingFaceTextDataLoader.Config(dataset="eleos_standard_mix"),
         optimizer=OptimizersContainer.Config(
             name="Muon",
-            lr=4e-4,
+            lr=3.5e-4,
             weight_decay=0.1,
             param_groups=_ELEOS_PARAM_GROUPS,
         ),
         lr_scheduler=LRSchedulersContainer.Config(
             warmup_steps=500,
-            decay_ratio=0.5,
+            decay_ratio=0.35,
             decay_type="cosine",
-            min_lr_factor=0.1,
+            min_lr_factor=0.05,
         ),
         training=TrainingConfig(
             local_batch_size=1,
-            global_batch_size=32,
+            global_batch_size=64,
             seq_len=1024,
             max_norm=0.5,
-            steps=35000,
+            steps=28000,
         ),
         parallelism=ParallelismConfig(
             expert_parallel_degree=1,
             expert_tensor_parallel_degree=1,
         ),
-        checkpoint=CheckpointManager.Config(interval=250),
+        checkpoint=CheckpointManager.Config(interval=150),
         activation_checkpoint=ActivationCheckpointConfig(
             mode="full",
         ),

@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -79,6 +80,9 @@ def test_generate(
     max_new_tokens: int = 32,
     batch_size: int = 1,
     top_k: int | None = None,
+    top_p: float | None = 0.9,
+    repetition_penalty: float = 1.15,
+    dtype: str = "bfloat16",
     seed: int | None = None,
     deterministic: bool = False,
 ):
@@ -187,6 +191,16 @@ def test_generate(
             f"Finished loading chkpt in {time.monotonic() - begin:.2f} seconds."
         )
 
+    # Convert floating-point parameters (keeping float32/complex64 buffers intact)
+    # to bfloat16 on CUDA/MPS for ~3-5x faster local inference & half memory usage.
+    use_bf16 = dtype == "bfloat16" and device.type in ("cuda", "mps")
+    if use_bf16:
+        for p in model.parameters():
+            if p.is_floating_point():
+                p.data = p.data.to(torch.bfloat16)
+        if getattr(model, "enable_weight_tying", False):
+            model.tok_embeddings.weight = model.output.weight
+
     device_mem_stats = device_memory_monitor.get_peak_stats()
     logger.info(
         f"{device_type.upper()} memory usage for model: "
@@ -209,14 +223,23 @@ def test_generate(
 
     # Run generation
     t0 = time.monotonic()
-    responses = generate(
-        model,
-        input_ids,
-        temperature=temperature,
-        max_new_tokens=max_new_tokens,
-        top_k=top_k,
-        seed=seed,
+    autocast_ctx = (
+        torch.autocast(device_type=device.type, dtype=torch.bfloat16)
+        if use_bf16
+        else contextlib.nullcontext()
     )
+    with autocast_ctx:
+        responses = generate(
+            model,
+            input_ids,
+            temperature=temperature,
+            max_new_tokens=max_new_tokens,
+            top_k=top_k,
+            top_p=top_p,
+            repetition_penalty=repetition_penalty,
+            eos_id=getattr(tokenizer, "eos_id", None),
+            seed=seed,
+        )
     t1 = time.monotonic()
     elapsed_sec = t1 - t0
 
@@ -309,6 +332,25 @@ if __name__ == "__main__":
     parser.add_argument(
         "--top_k", type=int, help="Prune to select from top_k probabilities. Optional"
     )
+    parser.add_argument(
+        "--top_p",
+        type=float,
+        default=0.9,
+        help="Nucleus sampling threshold in (0, 1]. Default is 0.9",
+    )
+    parser.add_argument(
+        "--repetition_penalty",
+        type=float,
+        default=1.15,
+        help="Repetition penalty (>= 1.0 discourages loops). Default is 1.15",
+    )
+    parser.add_argument(
+        "--dtype",
+        type=str,
+        choices=["bfloat16", "float32"],
+        default="bfloat16",
+        help="Inference precision on CUDA/MPS. Default is bfloat16",
+    )
     parser.add_argument("--seed", type=int, help="Random seed for reproducibility")
     parser.add_argument(
         "--deterministic",
@@ -336,6 +378,9 @@ if __name__ == "__main__":
         max_new_tokens=args.max_new_tokens,
         batch_size=args.batch_size,
         top_k=args.top_k,
+        top_p=args.top_p,
+        repetition_penalty=args.repetition_penalty,
+        dtype=args.dtype,
         seed=args.seed,
         deterministic=args.deterministic,
     )

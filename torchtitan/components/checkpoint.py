@@ -658,24 +658,22 @@ class CheckpointManager(Configurable):
                                         }
                         opt_sd = opt_wrapper.state_dict()
 
-                    # Check whether any current model parameter lacks optimizer state in checkpoint
-                    opt_param_fqns = set(opt_sd.get("state", {}).keys())
-                    curr_opt_state_keys = {
-                        f"{OPTIMIZER}.state.{fqn}.exp_avg" for fqn in opt_param_fqns
+                    # Always load per-FQN optimizer state tensors (exp_avg, exp_avg_sq, step)
+                    # while keeping current config param_groups so hot-loading new modules OR
+                    # re-partitioning param_groups (e.g. custom LR multipliers) never fails
+                    # with param_groups count/layout mismatches in DCP!
+                    existing_opt_state = {
+                        fqn: p_state
+                        for fqn, p_state in opt_sd.get("state", {}).items()
+                        if f"{OPTIMIZER}.state.{fqn}.exp_avg" in ckpt_keys
                     }
-                    if curr_opt_state_keys and not curr_opt_state_keys.issubset(ckpt_keys):
-                        logger.info(
-                            "Detected new hot-loaded model parameters not in checkpoint; "
-                            "loading existing per-FQN optimizer states while keeping current param_groups."
-                        )
-                        # Remove freshly initialized zero states for NEW params from opt.state
-                        # so AdamW initializes them cleanly on the first step, and only ask DCP
-                        # to load optimizer states that actually exist in the checkpoint.
-                        existing_opt_state = {
-                            fqn: p_state
-                            for fqn, p_state in opt_sd.get("state", {}).items()
-                            if f"{OPTIMIZER}.state.{fqn}.exp_avg" in ckpt_keys
-                        }
+                    if existing_opt_state:
+                        opt_param_fqns = set(opt_sd.get("state", {}).keys())
+                        if len(existing_opt_state) < len(opt_param_fqns):
+                            logger.info(
+                                "Detected new hot-loaded model parameters not in checkpoint; "
+                                "loading existing per-FQN optimizer states while keeping current param_groups."
+                            )
                         opt_sd_filtered = {"state": existing_opt_state}
 
                         class _PartialOptWrapper(Stateful):
