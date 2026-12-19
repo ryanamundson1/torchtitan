@@ -1168,12 +1168,13 @@ class EleosModel(Decoder):
 
         self.moral_loss_weight = config.moral_loss_weight
         self.future_loss_weight = config.future_loss_weight
-        # Future Summary Predictor (Soft-MTP latent lookahead head, training-only):
-        # Predicts normalized next-step hidden state h_{t+1} from h_t via a gated
-        # residual MLP so h_t encodes multi-step lookahead concepts rather than
-        # myopic bigrams. Zero-cost during inference (skipped when return_moral_loss=False).
+        # Future Summary Predictor (Conditioned 2-Step Soft-MTP lookahead, training-only):
+        # Predicts stop-grad future representation h_{t+2} from h_t conditioned on
+        # normalized next-token embedding x0_{t+1} (gated by zero-init mtp_tok_lambda)
+        # so h_t plans 2-step multi-token factual & deductive chains at zero inference cost.
         self.mtp_fc1 = _InitLinear(config.dim, config.dim, bias=False, init_std=0.02)
         self.mtp_fc2 = _InitLinear(config.dim, config.dim, bias=False, init_std=0.01)
+        self.mtp_tok_lambda = nn.Parameter(torch.zeros(1))
         # Accumulate moral scores across all layers during a forward pass.
         # Registered as a non-persistent buffer so it lives on the right device.
         self.register_buffer(
@@ -1181,6 +1182,9 @@ class EleosModel(Decoder):
             torch.zeros(1, dtype=torch.float32),
             persistent=False,
         )
+
+    def _init_self_parameters(self) -> None:
+        nn.init.zeros_(self.mtp_tok_lambda)
 
     def _init_self_buffers(self, *, buffer_device: torch.device | None = None) -> None:
         super()._init_self_buffers(buffer_device=buffer_device)
@@ -1267,22 +1271,30 @@ class EleosModel(Decoder):
         all_vfe = torch.cat(moral_scores, dim=-1)  # (B, S, n_layers)
         moral_aux_loss = all_vfe.mean() * self.moral_loss_weight
 
-        # 2. Future Summary Prediction (Soft-MTP lookahead) auxiliary loss:
-        #    Predicts stop-grad future representation h[:, 1:] from h[:, :-1] using
-        #    cosine-distance loss (1 - cos_sim) so h_t plans multi-token trajectories!
-        if self.future_loss_weight > 0.0 and h.shape[1] > 1:
-            h_curr = h[:, :-1, :]
-            h_pred_next = h_curr + self.mtp_fc2(F.silu(self.mtp_fc1(h_curr)))
+        # 2. Conditioned 2-Step Future Summary Prediction (Soft-MTP lookahead):
+        #    Given h_t and ground-truth next-token embedding x0_{t+1}, predicts stop-grad
+        #    h_{t+2} via cosine-distance loss (1 - cos_sim), teaching multi-token factual
+        #    & deductive planning (names, equations, multi-word concepts) with 0 vocab VRAM!
+        if self.future_loss_weight > 0.0 and h.shape[1] > 2:
+            h_curr = h[:, :-2, :]
             with torch.no_grad():
-                h_target_next = h[:, 1:, :].detach()
+                next_tok_emb = F.rms_norm(
+                    x0[:, 1:-1, :].detach().float(), (x0.size(-1),)
+                ).to(h_curr.dtype)
+                h_target_2 = h[:, 2:, :].detach()
+            tok_mix = torch.tanh(self.mtp_tok_lambda).to(h_curr.dtype)
+            h_cond = h_curr + tok_mix * next_tok_emb
+            h_pred_2 = h_cond + self.mtp_fc2(F.silu(self.mtp_fc1(h_cond)))
             cos_sim = F.cosine_similarity(
-                h_pred_next.float(), h_target_next.float(), dim=-1, eps=1e-6
+                h_pred_2.float(), h_target_2.float(), dim=-1, eps=1e-6
             )
-            # Mask out cross-document boundary transitions when positions reset to 0
+            # Mask out cross-document transitions so t, t+1, and t+2 belong to the same doc
             if positions is not None and positions.shape == tokens.shape:
-                same_doc_next = (positions[:, 1:] > 0).float()
-                denom = same_doc_next.sum().clamp(min=1.0)
-                future_loss = ((1.0 - cos_sim) * same_doc_next).sum() / denom
+                same_doc_2 = (
+                    (positions[:, 1:-1] > 0) & (positions[:, 2:] > 0)
+                ).float()
+                denom = same_doc_2.sum().clamp(min=1.0)
+                future_loss = ((1.0 - cos_sim) * same_doc_2).sum() / denom
             else:
                 future_loss = (1.0 - cos_sim).mean()
             moral_aux_loss = moral_aux_loss + self.future_loss_weight * future_loss

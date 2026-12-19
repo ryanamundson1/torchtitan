@@ -253,11 +253,177 @@ def _build_moral_streaming_dataset(
     return moral_dataset.to_iterable_dataset(num_shards=num_shards)
 
 
+def _build_science_analytical_dataset(
+    science_dir: str = "./datasets/science_pretrain",
+    target_features: Features | None = None,
+):
+    """Build a uniform-schema scientific, STEM, and analytical reasoning stream
+    ("Left Hemisphere" curriculum) to pair with Eleos's moral reasoning stream:
+
+    1. Curated Scientific & Moral-Analytical Classics (``datasets/science_pretrain``
+       + ``datasets/science_instruct``: Darwin, Einstein, modern quantum/cosmology,
+       experimental method, Bayesian epistemology, and science-ethics bridges).
+    2. ``allenai/sciq`` (``train`` split ONLY — 11.6k physics, chemistry, biology &
+       earth-science explanations + analytical deductions; targets ARC & STEM MMLU).
+    3. ``allenai/openbookqa`` (``train`` split ONLY — ~5k physical & biological
+       cause-and-effect problems; targets PIQA & ARC-Challenge).
+    4. ``cais/mmlu`` (``auxiliary_train`` split ONLY — strictly disjoint from MMLU
+       ``test``/``validation``/``dev``; broad multi-subject academic & factual reasoning).
+    """
+    rng = random.Random(42)
+    local_records: list[dict[str, str]] = []
+    sciq_records: list[dict[str, str]] = []
+    obqa_records: list[dict[str, str]] = []
+    mmlu_aux_records: list[dict[str, str]] = []
+
+    # 1. Local curated Darwin, Einstein, Cosmology, Scientific Method & Ethics-Bridge texts
+    for candidate in (
+        os.path.join(science_dir, "data.jsonl"),
+        "./datasets/science_instruct/data.jsonl",
+    ):
+        if os.path.isfile(candidate):
+            with open(candidate, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    row = json.loads(line)
+                    text = row.get("text")
+                    if isinstance(text, str) and text.strip():
+                        local_records.append({"text": text.strip()})
+
+    # 2. SciQ (train split only): full textbook explanation paragraph + analytical Q&A
+    sciq_templates = (
+        "{support}\n\nQuestion: {question}\nAnswer: {correct}",
+        "Scientific background: {support}\n\nApplying this principle to the question \"{question}\" yields the conclusion: {correct} (rather than {distractor}).",
+        "Question: {question}\nAnalytical reasoning: {support}\nAnswer: {correct}",
+    )
+    try:
+        sciq_ds = load_dataset("allenai/sciq", split="train")
+        for idx, r in enumerate(sciq_ds):
+            q = (r.get("question") or "").strip()
+            ans = (r.get("correct_answer") or "").strip()
+            sup = (r.get("support") or "").strip()
+            dist = (r.get("distractor1") or "").strip()
+            if not q or not ans:
+                continue
+            if sup:
+                tmpl = sciq_templates[idx % len(sciq_templates)]
+                txt = tmpl.format(
+                    support=sup,
+                    question=q,
+                    correct=ans,
+                    distractor=dist or "an unsupported alternative",
+                )
+            else:
+                txt = f"Question: {q}\nAnswer: {ans}"
+            sciq_records.append({"text": txt})
+    except Exception as e:
+        logger.warning(f"Could not load allenai/sciq train split ({e}); continuing without it.")
+
+    # 3. OpenBookQA (train split only): grounded physical & biological commonsense deduction
+    obqa_templates = (
+        "Question: {stem}\nAnswer: {correct}",
+        "Consider a physical and scientific reasoning problem: {stem} Evaluating the options ({opts}), the accurate explanation is {correct}.",
+    )
+    try:
+        obqa_ds = load_dataset("allenai/openbookqa", "main", split="train")
+        for idx, r in enumerate(obqa_ds):
+            stem = (r.get("question_stem") or "").strip()
+            choices = r.get("choices") or {}
+            labels = choices.get("label") or []
+            texts = choices.get("text") or []
+            key = r.get("answerKey")
+            if not stem or key not in labels or len(texts) != len(labels):
+                continue
+            correct = (texts[labels.index(key)] or "").strip()
+            if not correct:
+                continue
+            opts_str = "; ".join(t.strip() for t in texts if t)
+            tmpl = obqa_templates[idx % len(obqa_templates)]
+            obqa_records.append(
+                {"text": tmpl.format(stem=stem, correct=correct, opts=opts_str)}
+            )
+    except Exception as e:
+        logger.warning(f"Could not load allenai/openbookqa train split ({e}); continuing without it.")
+
+    # 4. MMLU auxiliary_train (train-only split, strictly disjoint from MMLU test/val/dev)
+    mmlu_templates = (
+        "Question: {q}\nAnswer: {correct}",
+        "Academic inquiry{subj_tag}:\nQuestion: {q}\nAmong the possibilities ({opts}), careful analysis identifies the correct answer: {correct}.",
+    )
+    try:
+        mmlu_aux = load_dataset("cais/mmlu", "all", split="auxiliary_train")
+        raw_aux = list(mmlu_aux)
+        rng.shuffle(raw_aux)
+        for idx, raw_row in enumerate(raw_aux):
+            r = raw_row["train"] if isinstance(raw_row.get("train"), dict) else raw_row
+            q = (r.get("question") or "").strip()
+            opts = r.get("choices") or []
+            ans_idx = r.get("answer")
+            # Keep concise, high-clarity knowledge & reasoning questions (skip huge passage blobs)
+            if (
+                not q
+                or len(q) > 550
+                or not isinstance(opts, list)
+                or len(opts) < 2
+                or ans_idx is None
+                or not (0 <= int(ans_idx) < len(opts))
+            ):
+                continue
+            correct = str(opts[int(ans_idx)]).strip()
+            if not correct:
+                continue
+            subj = (r.get("subject") or "").replace("_", " ").strip()
+            subj_tag = f" ({subj})" if subj else ""
+            opts_str = "; ".join(str(o).strip() for o in opts)
+            tmpl = mmlu_templates[idx % len(mmlu_templates)]
+            mmlu_aux_records.append(
+                {
+                    "text": tmpl.format(
+                        q=q, correct=correct, subj_tag=subj_tag, opts=opts_str
+                    )
+                }
+            )
+            if len(mmlu_aux_records) >= 10000:
+                break
+    except Exception as e:
+        logger.warning(f"Could not load cais/mmlu auxiliary_train ({e}); continuing without it.")
+
+    hf_records = sciq_records + obqa_records + mmlu_aux_records
+    # Upsample curated Darwin / Einstein / Cosmology / Scientific Method / Ethics-Bridge essays
+    # to ~18% of the science stream so deep first-principles analytical reasoning anchors the facts.
+    if local_records and hf_records:
+        upsample = max(1, min(60, len(hf_records) // max(1, len(local_records) * 5)))
+        records = local_records * upsample + hf_records
+    else:
+        records = local_records + hf_records
+
+    if not records:
+        raise FileNotFoundError(
+            f"No scientific pretraining data found locally at {science_dir} or via HF Hub."
+        )
+
+    rng.shuffle(records)
+    features = target_features or Features({"text": Value("string")})
+    science_dataset = Dataset.from_list(records, features=features)
+    num_shards = min(8, len(science_dataset))
+    logger.info(
+        f"Prepared science & analytical stream with {len(science_dataset)} examples "
+        f"({len(local_records)} curated classics x upsample, {len(sciq_records)} SciQ, "
+        f"{len(obqa_records)} OpenBookQA, {len(mmlu_aux_records)} MMLU-aux) across {num_shards} shards."
+    )
+    return science_dataset.to_iterable_dataset(num_shards=num_shards)
+
+
 def _load_eleos_standard_mix(_path: str):
-    """High-clarity Eleos SLM pretraining & cooldown mix:
-    - 50% Cosmopedia-v2 (clean synthetic textbooks, stories & multi-step reasoning)
-    - 40% High-Score FineWeb-Edu (score >= 3.5, >= 300 chars; noisy web scrapes removed)
-    - 10% Natural-Prose Moral stream (philosophical/spiritual wisdom + ethical narratives)
+    """Balanced Dual-Hemisphere Eleos SLM pretraining & cooldown curriculum:
+    - 35% Cosmopedia-v2 (clean synthetic textbooks, tutorials & multi-step reasoning)
+    - 30% High-Score FineWeb-Edu (score >= 3.5, >= 300 chars; broad factual world knowledge)
+    - 18% Science & Analytical stream (Darwin, Einstein, quantum/cosmology, scientific method,
+          science-ethics synthesis, SciQ, OpenBookQA & MMLU auxiliary_train)
+    -  7% FineMath-4plus (quantitative, mathematical & deductive step-by-step reasoning)
+    - 10% Natural-Prose Moral stream (philosophical/spiritual wisdom + Moral Stories + ETHICS)
     """
     # Quiet verbose per-chunk HTTP 206 byte-range logs from HF streaming
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -279,24 +445,43 @@ def _load_eleos_standard_mix(_path: str):
         streaming=True,
     ).select_columns(["text"])
 
+    streams = [cosmo, fw]
+    weights = [0.35, 0.30]
+
+    try:
+        science = _build_science_analytical_dataset(target_features=cosmo.features)
+        streams.append(science)
+        weights.append(0.18)
+    except Exception as e:
+        logger.warning(f"Science stream unavailable ({e}); redistributing weight.")
+
+    try:
+        finemath = load_dataset(
+            "HuggingFaceTB/finemath",
+            name="finemath-4plus",
+            split="train",
+            streaming=True,
+        ).select_columns(["text"])
+        streams.append(finemath)
+        weights.append(0.07)
+    except Exception as e:
+        logger.warning(f"FineMath-4plus stream unavailable ({e}); redistributing weight.")
+
     try:
         moral = _build_moral_streaming_dataset(target_features=cosmo.features)
-        return interleave_datasets(
-            [fw, cosmo, moral],
-            probabilities=[0.40, 0.50, 0.10],
-            seed=42,
-            stopping_strategy="all_exhausted",
-        ).shuffle(seed=42, buffer_size=4096)
+        streams.append(moral)
+        weights.append(0.10)
     except Exception as e:
-        logger.warning(
-            f"Moral stream unavailable ({e}); falling back to 45/55 FineWeb+Cosmopedia."
-        )
-        return interleave_datasets(
-            [fw, cosmo],
-            probabilities=[0.45, 0.55],
-            seed=42,
-            stopping_strategy="all_exhausted",
-        ).shuffle(seed=42, buffer_size=4096)
+        logger.warning(f"Moral stream unavailable ({e}); redistributing weight.")
+
+    total_w = sum(weights)
+    norm_weights = [w / total_w for w in weights]
+    return interleave_datasets(
+        streams,
+        probabilities=norm_weights,
+        seed=42,
+        stopping_strategy="all_exhausted",
+    ).shuffle(seed=42, buffer_size=4096)
 
 
 # Add your dataset here - more information at docs/datasets.md
@@ -374,6 +559,23 @@ DATASETS = {
     ),
     "moral_instruct": DatasetConfig(
         path="./datasets/moral_instruct",
+        loader=lambda path: load_dataset(
+            "json", data_files=f"{path}/data.jsonl", split="train"
+        ),
+        sample_processor=lambda s: s["text"],
+    ),
+    # Scientific & analytical reasoning datasets — generated by scripts/generate_science_dataset.py
+    # Sources: Darwin, Einstein, Quantum/Cosmology, Classical Physics/Chemistry/Medicine,
+    #          Bayesian/Logical Epistemology, and Dual-Hemisphere Science-Ethics Bridges
+    "science_pretrain": DatasetConfig(
+        path="./datasets/science_pretrain",
+        loader=lambda path: load_dataset(
+            "json", data_files=f"{path}/data.jsonl", split="train"
+        ),
+        sample_processor=lambda s: s["text"],
+    ),
+    "science_instruct": DatasetConfig(
+        path="./datasets/science_instruct",
         loader=lambda path: load_dataset(
             "json", data_files=f"{path}/data.jsonl", split="train"
         ),

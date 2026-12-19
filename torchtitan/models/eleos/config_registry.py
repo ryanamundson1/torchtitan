@@ -80,7 +80,7 @@ _ELEOS_PARAM_GROUPS = [
     #    for hot-loading, so give them an 8x AdamW LR multiplier (ResFormer /
     #    modded-nanogpt convention) so they open promptly without weight decay.
     ParamGroupConfig(
-        pattern=r"(attn_log_scale|v_resid_lambda|qk_norm_lambda|x0_skip_lambda|efe_surprise_gain)",
+        pattern=r"(attn_log_scale|v_resid_lambda|qk_norm_lambda|x0_skip_lambda|efe_surprise_gain|mtp_tok_lambda)",
         lr_multiplier=8.0,
         weight_decay_multiplier=0.0,
         use_muon=False,
@@ -109,11 +109,13 @@ def eleos_small() -> Trainer.Config:
     """Small scale training config (~420M params, 24 layers, tied embeddings).
 
     Uses 2025/2026 SLM training & WSD cooldown best practices (Qwen3, SmolLM3, Moonlight Muon):
-    - High-clarity Eleos interleaved mix (`eleos_standard_mix`: 50% Cosmopedia-v2 textbooks,
-      40% FineWeb-Edu score>=3.5, 10% natural-prose Moral wisdom & ethical narratives)
+    - Balanced Dual-Hemisphere Eleos curriculum (`eleos_standard_mix`: 35% Cosmopedia-v2,
+      30% FineWeb-Edu score>=3.5, 18% Science/Analytical [Darwin, Einstein, Cosmology, SciQ,
+      OpenBookQA, MMLU-aux], 7% FineMath-4plus, 10% Moral wisdom & ethical narratives)
     - Hybrid Muon + AdamW optimizer (`name="Muon"`) with dedicated gate & vocab LR multipliers
-    - Larger 64-sequence global batch (`65,536` tokens/step) + smooth WSD cosine cooldown
-      (`lr=3.5e-4`, `decay_ratio=0.35`, `min_lr_factor=0.05`, `steps=28000`)
+    - 64-sequence global batch (`65,536` tokens/step) + extended smooth cosine schedule
+      (`lr=2.3e-4`, `decay_ratio=0.50`, `min_lr_factor=0.10`, `steps=34000`) so resuming
+      from `step-23550` continues smoothly at ~1.66e-4 without premature LR starvation.
     """
     return Trainer.Config(
         hf_assets_path="./assets/hf/eleos-tokenizer",
@@ -121,22 +123,22 @@ def eleos_small() -> Trainer.Config:
         dataloader=HuggingFaceTextDataLoader.Config(dataset="eleos_standard_mix"),
         optimizer=OptimizersContainer.Config(
             name="Muon",
-            lr=3.5e-4,
+            lr=2.3e-4,
             weight_decay=0.1,
             param_groups=_ELEOS_PARAM_GROUPS,
         ),
         lr_scheduler=LRSchedulersContainer.Config(
             warmup_steps=500,
-            decay_ratio=0.35,
+            decay_ratio=0.50,
             decay_type="cosine",
-            min_lr_factor=0.05,
+            min_lr_factor=0.10,
         ),
         training=TrainingConfig(
             local_batch_size=1,
             global_batch_size=64,
             seq_len=1024,
             max_norm=0.5,
-            steps=28000,
+            steps=34000,
         ),
         parallelism=ParallelismConfig(
             expert_parallel_degree=1,
