@@ -123,7 +123,7 @@ def eleos_small() -> Trainer.Config:
         dataloader=HuggingFaceTextDataLoader.Config(dataset="eleos_standard_mix"),
         optimizer=OptimizersContainer.Config(
             name="Muon",
-            lr=2.3e-4,
+            lr=1.8e-4,
             weight_decay=0.1,
             param_groups=_ELEOS_PARAM_GROUPS,
         ),

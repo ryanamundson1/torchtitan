@@ -37,6 +37,35 @@ def _process_c4_text(sample: dict[str, Any]) -> str:
     return sample["text"]
 
 
+def _load_hf_parquet_safe(repo_id: str, subset: str, split: str):
+    """Load a HuggingFace dataset split resiliently across datasets 3.x and 4.x+.
+
+    Falls back to direct ``HfFileSystem`` Parquet shard discovery via the
+    ``"parquet"`` packaged builder when ``datasets >= 4.x`` rejects repositories
+    that still contain legacy ``.py`` loading scripts on ``main`` (such as
+    ``demelin/moral_stories`` or ``hendrycks/ethics``).
+    """
+    for rev in ("refs/convert/parquet", None):
+        try:
+            kw = {"revision": rev} if rev else {}
+            return load_dataset(repo_id, subset, split=split, **kw)
+        except Exception:
+            continue
+    from huggingface_hub import HfFileSystem
+
+    fs = HfFileSystem()
+    for pattern in (
+        f"datasets/{repo_id}@refs/convert/parquet/{subset}/{split}/*.parquet",
+        f"datasets/{repo_id}/{subset}/{split}/*.parquet",
+        f"datasets/{repo_id}/{subset}/*{split}*.parquet",
+    ):
+        matches = fs.glob(pattern)
+        if matches:
+            uris = [f"hf://{m}" for m in sorted(matches)]
+            return load_dataset("parquet", data_files=uris, split="train")
+    raise RuntimeError(f"No Parquet files found for {repo_id} ({subset}/{split})")
+
+
 def _filter_high_clarity_fineweb(batch: dict[str, list[Any]]) -> list[bool]:
     """Filter FineWeb-Edu for high educational clarity (score >= 3.5, >= 300 chars).
 
@@ -103,12 +132,9 @@ def _build_moral_streaming_dataset(
 
     # 2. Moral Stories (structured social/ethical narratives formatted as varied prose)
     ms_ds = None
-    for ms_kwargs in (
-        {"name": "full", "revision": "refs/convert/parquet"},
-        {"name": "cls-action+norm-minimal_pairs"},
-    ):
+    for ms_subset in ("full", "cls-action+norm-minimal_pairs"):
         try:
-            ms_ds = load_dataset("demelin/moral_stories", split="train", **ms_kwargs)
+            ms_ds = _load_hf_parquet_safe("demelin/moral_stories", ms_subset, "train")
             break
         except Exception:
             continue
@@ -186,15 +212,10 @@ def _build_moral_streaming_dataset(
 
     # 3. Hendrycks ETHICS commonsense scenarios (sampled & varied natural prose)
     eth_ds = None
-    for eth_kwargs in (
-        {"name": "commonsense", "revision": "refs/convert/parquet"},
-        {"name": "commonsense"},
-    ):
-        try:
-            eth_ds = load_dataset("hendrycks/ethics", split="train", **eth_kwargs)
-            break
-        except Exception:
-            continue
+    try:
+        eth_ds = _load_hf_parquet_safe("hendrycks/ethics", "commonsense", "train")
+    except Exception:
+        eth_ds = None
 
     eth_pos_templates = (
         "Consider the following everyday action: \"{inp}\" From a commonsense standpoint, this behavior is considerate, reasonable, and respectful of others.",

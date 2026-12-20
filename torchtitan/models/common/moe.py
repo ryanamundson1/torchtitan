@@ -281,9 +281,9 @@ class TokenChoiceTopKRouter(Module):
         """
         # scores shape (bs*slen, num_experts)
         # Compute gate in float32 to help stability of expert load balancing.
-        # MPS autocast does not support dtype=torch.float32 (emits a UserWarning and
-        # disables itself), so cast explicitly to float32 on MPS.
-        if x.device.type == "mps":
+        # MPS and CPU autocast do not support dtype=torch.float32 (emit a UserWarning
+        # and disable themselves), so cast explicitly to float32 on MPS/CPU.
+        if x.device.type in ("mps", "cpu"):
             gate_bias = (
                 self.gate.bias.float() if self.gate.bias is not None else None
             )
