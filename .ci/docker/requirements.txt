@@ -4,7 +4,7 @@ tensorboard
 wandb
 fsspec
 tyro >= 1.0.5
-tokenizers >= 0.15.0
+tokenizers >= 0.15.0, < 0.24.0
 safetensors
 einops
 pillow

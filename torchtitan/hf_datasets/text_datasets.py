@@ -406,7 +406,7 @@ def _build_science_analytical_dataset(
                     )
                 }
             )
-            if len(mmlu_aux_records) >= 10000:
+            if len(mmlu_aux_records) >= 40000:
                 break
     except Exception as e:
         logger.warning(f"Could not load cais/mmlu auxiliary_train ({e}); continuing without it.")

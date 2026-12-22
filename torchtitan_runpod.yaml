@@ -1,19 +1,28 @@
-name: eleos-small-runpod
+name: eleos-small-oneshot
 
 resources:
   cloud: runpod
-  # Single A100-80GB or H100-80GB gives native BF16 Tensor Cores (40,000-65,000+ tps)
-  # Change to H100:1 for Hopper native grouped_mm MoE acceleration!
-  accelerators: A100-80GB:1
-  use_spot: true
+  # Prefer H100 80GB (SM90 unlocks native torch._grouped_mm for Eleos's 22 MoE layers -> ~100k+ tok/s),
+  # with automatic fallback to A100-80GB (~45k tok/s) if H100 is out of stock in a region.
+  any_of:
+    - accelerators: H100-SXM:1
+    - accelerators: H100:1
+    - accelerators: A100-80GB:1
+  # Keep use_spot: false for an uninterrupted one-shot ~10h run on Secure/Community Cloud,
+  # or set true if launching via `sky jobs launch` managed spot recovery.
+  use_spot: false
   disk_size: 150
 
 workdir: .
 
+# Automatically syncs your local Mac step-25050 checkpoint straight onto the RunPod GPU pod!
+file_mounts:
+  /checkpoints/step-25050: /Users/ramundson/git/outputs/outputs/checkpoint/step-25050
+
 envs:
-  ELEOS_CONFIG: "eleos_small"
-  TOTAL_STEPS: "60000"
-  INITIAL_CHECKPOINT: ""  # Optional path on pod, e.g. /workspace/checkpoints/step-19750
+  ELEOS_CONFIG: "eleos_small_runpod"
+  TOTAL_STEPS: "40000"
+  INITIAL_CHECKPOINT: "/checkpoints/step-25050"
 
 setup: |
   set -e
@@ -27,19 +36,19 @@ run: |
   export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
   EXTRA_ARGS=""
-  if [ -n "$INITIAL_CHECKPOINT" ] && [ -d "$INITIAL_CHECKPOINT" ]; then
+  # If ./outputs/checkpoint already has a newer saved step from an interrupted run on this pod,
+  # let TorchTitan auto-resume from ./outputs/checkpoint; otherwise seed from INITIAL_CHECKPOINT.
+  if compgen -G "./outputs/checkpoint/step-*" > /dev/null; then
+    echo "Found existing pod checkpoint in ./outputs/checkpoint; resuming from latest pod step..."
+  elif [ -n "$INITIAL_CHECKPOINT" ] && [ -d "$INITIAL_CHECKPOINT" ]; then
+    echo "Seeding one-shot run from $INITIAL_CHECKPOINT ..."
     EXTRA_ARGS="--checkpoint.initial_load_path $INITIAL_CHECKPOINT --checkpoint.no_initial_load_model_only --checkpoint.exclude_from_loading dataloader"
   fi
 
-  # On an 80GB A100/H100, local_batch_size=16 with selective AC maximizes BF16 Tensor Core MFU!
   torchrun --nproc_per_node=1 -m torchtitan.train \
     --module eleos \
     --config "$ELEOS_CONFIG" \
-    --training.global_batch_size 64 \
-    --training.local_batch_size 16 \
-    --training.seq_len 2048 \
     --training.steps "$TOTAL_STEPS" \
-    --activation_checkpoint.mode selective \
     --checkpoint.enable \
     --checkpoint.folder ./outputs/checkpoint \
     --checkpoint.interval 500 \

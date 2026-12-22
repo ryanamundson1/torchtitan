@@ -24,7 +24,10 @@ from torch.distributed.tensor.parallel import (
     parallelize_module,
     RowwiseParallel,
 )
+from torchtitan.components.checkpoint import install_dcp_compat_shims
 from torchtitan.components.metrics import build_device_memory_monitor
+
+install_dcp_compat_shims()
 from torchtitan.config import ConfigManager, DebugConfig
 from torchtitan.distributed import ParallelDims, utils as dist_utils
 from torchtitan.tools import utils

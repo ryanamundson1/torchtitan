@@ -152,6 +152,47 @@ def eleos_small() -> Trainer.Config:
     )
 
 
+def eleos_small_runpod() -> Trainer.Config:
+    """One-shot high-throughput RunPod config (1x H100-80GB or A100-80GB) designed
+    to scale `eleos_small` from `step-25050` (~0.9B tokens) by +3.9B clean tokens
+    to `step-40000` (~4.8B total tokens) and anneal loss into the ~2.0–2.2 target zone.
+
+    Key upgrades over the 2x T4 Kaggle config:
+    - Full FP32 master weights + native BF16 Tensor Core AMP (`mixed_precision_param="bfloat16"`)
+    - 2048 context length & 128 global batch (`262,144` tokens/step, 4x smoother gradients)
+    - `local_batch_size=16` + `selective` activation checkpointing for ~40% higher MFU on 80GB VRAM
+    - WSD cruise (`lr=2.4e-4` through step 28,000) + deep 12,000-step cosine cooldown to `1.2e-5`
+    """
+    cfg = eleos_small()
+    cfg.optimizer = OptimizersContainer.Config(
+        name="Muon",
+        lr=2.4e-4,
+        weight_decay=0.1,
+        param_groups=_ELEOS_PARAM_GROUPS,
+    )
+    cfg.lr_scheduler = LRSchedulersContainer.Config(
+        warmup_steps=500,
+        decay_ratio=0.30,
+        decay_type="cosine",
+        min_lr_factor=0.05,
+    )
+    cfg.training = TrainingConfig(
+        local_batch_size=16,
+        global_batch_size=128,
+        seq_len=2048,
+        max_norm=0.5,
+        steps=40000,
+    )
+    cfg.checkpoint = CheckpointManager.Config(
+        interval=500,
+        keep_latest_k=3,
+    )
+    cfg.activation_checkpoint = ActivationCheckpointConfig(
+        mode="selective",
+    )
+    return cfg
+
+
 def eleos_small_moral() -> Trainer.Config:
     """Moral fine-tuning phase for the small model.
 

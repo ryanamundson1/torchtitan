@@ -9,19 +9,73 @@ from __future__ import annotations
 import enum
 import functools
 import os
+import pathlib
 import queue
 import re
 import shutil
+import sys
 import threading
 import time
+import types
 from concurrent.futures import Future
+
+# Python 3.13 pickled pathlib.PosixPath as `pathlib._local.PosixPath`, which fails to
+# unpickle on Python <= 3.12 (e.g. RunPod Ubuntu 22.04 containers) unless `pathlib._local`
+# is aliased in `sys.modules`.
+if "pathlib._local" not in sys.modules:
+    _pathlib_local = types.ModuleType("pathlib._local")
+    for _attr in (
+        "Path",
+        "PosixPath",
+        "WindowsPath",
+        "PurePath",
+        "PurePosixPath",
+        "PureWindowsPath",
+    ):
+        if hasattr(pathlib, _attr):
+            setattr(_pathlib_local, _attr, getattr(pathlib, _attr))
+    setattr(pathlib, "_local", _pathlib_local)
+    sys.modules["pathlib._local"] = _pathlib_local
+import dataclasses
 from dataclasses import dataclass, field
 from typing import Any, cast, Literal
 
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
+import torch.distributed.checkpoint.metadata as _dcp_meta
 import torch.nn as nn
+
+
+def install_dcp_compat_shims() -> None:
+    """Allow older local PyTorch installations (e.g. Mac MPS) to load DCP `.metadata`
+    saved by newer PyTorch versions (e.g. RunPod/cloud) when dataclasses such as
+    `TensorProperties` append trailing fields to their pickled tuple state.
+    """
+    for _name in dir(_dcp_meta):
+        _cls = getattr(_dcp_meta, _name, None)
+        if (
+            isinstance(_cls, type)
+            and dataclasses.is_dataclass(_cls)
+            and "__setstate__" in _cls.__dict__
+            and not getattr(_cls.__setstate__, "_eleos_compat", False)
+        ):
+            _orig_setstate = _cls.__setstate__
+            _n_fields = len(dataclasses.fields(_cls))
+
+            def _make_setstate(_orig, _n):
+                def _compat_setstate(self, state):
+                    if isinstance(state, (tuple, list)) and len(state) > _n:
+                        state = tuple(state[:_n])
+                    return _orig(self, state)
+
+                _compat_setstate._eleos_compat = True  # type: ignore[attr-defined]
+                return _compat_setstate
+
+            _cls.__setstate__ = _make_setstate(_orig_setstate, _n_fields)
+
+
+install_dcp_compat_shims()
 from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
 from torch.distributed.checkpoint import HuggingFaceStorageWriter
 try:
