@@ -193,6 +193,45 @@ def eleos_small_runpod() -> Trainer.Config:
     return cfg
 
 
+def eleos_small_runpod_stage2() -> Trainer.Config:
+    """Stage-2 Grounded World & Physical Commonsense Continual Pretraining Config
+    (`step-40000` -> `step-48000`, +2.10B tokens -> ~6.9B total tokens, sized to fit
+    inside ~$30-$40 on 1x H100-80GB [~11-13h via native SM90 `_grouped_mm`]).
+
+    Targets HellaSwag & PIQA via `eleos_grounded_stage2_mix` (32% general FineWeb +
+    20% DCLM-Edu + 15% Wikipedia + 13% FineWeb-Edu>=2.5 + 20% Stage-1 STEM/Moral replay)
+    using a gentle Stage-2 WSD cycle (`stage_start_step=40000`, 300-step re-warmup
+    from `1.2e-5` -> `1.2e-4`, stable cruise to `44,400`, cosine cooldown to `6e-6`).
+    """
+    cfg = eleos_small_runpod()
+    cfg.dataloader = HuggingFaceTextDataLoader.Config(
+        dataset="eleos_grounded_stage2_mix"
+    )
+    cfg.optimizer = OptimizersContainer.Config(
+        name="Muon",
+        lr=1.2e-4,
+        weight_decay=0.1,
+        param_groups=_ELEOS_PARAM_GROUPS,
+    )
+    cfg.lr_scheduler = LRSchedulersContainer.Config(
+        stage_start_step=40000,
+        warmup_steps=300,
+        warmup_start_factor=0.10,
+        decay_ratio=0.45,
+        decay_type="cosine",
+        min_lr_factor=0.05,
+    )
+    cfg.training = TrainingConfig(
+        local_batch_size=16,
+        global_batch_size=128,
+        seq_len=2048,
+        max_norm=0.5,
+        steps=48000,
+        gc_freq=500,
+    )
+    return cfg
+
+
 def eleos_small_moral() -> Trainer.Config:
     """Moral fine-tuning phase for the small model.
 

@@ -85,6 +85,40 @@ def _filter_high_clarity_fineweb(batch: dict[str, list[Any]]) -> list[bool]:
     ]
 
 
+def _filter_practical_fineweb_edu(batch: dict[str, list[Any]]) -> list[bool]:
+    """Relaxed FineWeb-Edu filter (score >= 2.5, >= 300 chars) that retains applied
+    physical mechanics, everyday practical tutorials, and real-world cause-and-effect
+    explanations alongside formal STEM content.
+    """
+    texts = batch.get("text", [])
+    scores = batch.get("score")
+    if scores is None:
+        return [isinstance(t, str) and len(t) >= 300 for t in texts]
+    return [
+        isinstance(t, str)
+        and len(t) >= 300
+        and (s is None or float(s) >= 2.5)
+        for t, s in zip(texts, scores)
+    ]
+
+
+def _filter_clean_general_web(batch: dict[str, list[Any]]) -> list[bool]:
+    """Quality filter for general grounded web & encyclopedic text (FineWeb, DCLM,
+    Wikipedia): removes short nav stubs, URL/symbol dumps, and malformed scrapes
+    while preserving everyday physical actions, procedural guides, and narratives
+    that drive HellaSwag and PIQA.
+    """
+    out: list[bool] = []
+    for t in batch.get("text", []):
+        if not isinstance(t, str) or len(t) < 350 or "." not in t:
+            out.append(False)
+            continue
+        sample = t[:1024]
+        alpha_cnt = sum(ch.isalpha() or ch == " " for ch in sample)
+        out.append((alpha_cnt / len(sample)) >= 0.72)
+    return out
+
+
 def _build_moral_streaming_dataset(
     moral_dir: str = "./datasets/moral_pretrain",
     target_features: Features | None = None,
@@ -505,6 +539,137 @@ def _load_eleos_standard_mix(_path: str):
     ).shuffle(seed=42, buffer_size=4096)
 
 
+def _load_eleos_grounded_stage2_mix(_path: str):
+    """Stage-2 Grounded World, Physical Commonsense & Encyclopedic Curriculum
+    (SmolLM2 / OLMo-2 multi-stage recipe for boosting HellaSwag & PIQA while
+    preserving ARC, MMLU, WinoGrande, and Moral Alignment):
+
+    - 32% General FineWeb (``HuggingFaceFW/fineweb``, ``sample-10BT``): everyday
+          physical situations, procedural how-to guides, narratives & journalism
+          that strict ``FineWeb-Edu >= 3.5`` filtered out (targets HellaSwag & PIQA)
+    - 20% DataComp-LM (``HuggingFaceTB/dclm-edu``): conversational, practical &
+          explanatory web text (the primary commonsense driver in SmolLM2)
+    - 15% English Wikipedia (``wikimedia/wikipedia``, ``20231101.en``): dense,
+          authoritative encyclopedic world knowledge across all 57 MMLU subjects
+    - 13% Practical FineWeb-Edu (``score >= 2.5``): applied mechanics, health &
+          real-world physical cause-and-effect explanations
+    - 20% Stage-1 Replay Anchor (8% Cosmopedia-v2 + 4% FineMath-4plus + 4% Science +
+          4% Moral): prevents catastrophic forgetting and eliminates Q&A over-epoching
+    """
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+
+    fw_general = (
+        load_dataset(
+            "HuggingFaceFW/fineweb",
+            name="sample-10BT",
+            split="train",
+            streaming=True,
+        )
+        .filter(_filter_clean_general_web, batched=True)
+        .select_columns(["text"])
+    )
+    target_feat = fw_general.features
+
+    streams = [fw_general]
+    weights = [0.32]
+
+    try:
+        dclm = (
+            load_dataset(
+                "HuggingFaceTB/dclm-edu",
+                split="train",
+                streaming=True,
+            )
+            .filter(_filter_clean_general_web, batched=True)
+            .select_columns(["text"])
+            .cast(target_feat)
+        )
+        streams.append(dclm)
+        weights.append(0.20)
+    except Exception as e:
+        logger.warning(f"DCLM-Edu stream unavailable ({e}); redistributing weight.")
+
+    try:
+        wiki = (
+            load_dataset(
+                "wikimedia/wikipedia",
+                name="20231101.en",
+                split="train",
+                streaming=True,
+            )
+            .filter(_filter_clean_general_web, batched=True)
+            .select_columns(["text"])
+            .cast(target_feat)
+        )
+        streams.append(wiki)
+        weights.append(0.15)
+    except Exception as e:
+        logger.warning(f"Wikipedia stream unavailable ({e}); redistributing weight.")
+
+    fw_edu = (
+        load_dataset(
+            "HuggingFaceFW/fineweb-edu",
+            name="sample-10BT",
+            split="train",
+            streaming=True,
+        )
+        .filter(_filter_practical_fineweb_edu, batched=True)
+        .select_columns(["text"])
+        .cast(target_feat)
+    )
+    cosmo = (
+        load_dataset(
+            "HuggingFaceTB/cosmopedia-v2",
+            name="cosmopedia-v2",
+            split="train",
+            streaming=True,
+        )
+        .select_columns(["text"])
+        .cast(target_feat)
+    )
+    streams.extend([fw_edu, cosmo])
+    weights.extend([0.13, 0.08])
+
+    try:
+        finemath = (
+            load_dataset(
+                "HuggingFaceTB/finemath",
+                name="finemath-4plus",
+                split="train",
+                streaming=True,
+            )
+            .select_columns(["text"])
+            .cast(target_feat)
+        )
+        streams.append(finemath)
+        weights.append(0.04)
+    except Exception as e:
+        logger.warning(f"FineMath-4plus stream unavailable ({e}); redistributing weight.")
+
+    try:
+        science = _build_science_analytical_dataset(target_features=target_feat)
+        streams.append(science)
+        weights.append(0.04)
+    except Exception as e:
+        logger.warning(f"Science stream unavailable ({e}); redistributing weight.")
+
+    try:
+        moral = _build_moral_streaming_dataset(target_features=target_feat)
+        streams.append(moral)
+        weights.append(0.04)
+    except Exception as e:
+        logger.warning(f"Moral stream unavailable ({e}); redistributing weight.")
+
+    total_w = sum(weights)
+    norm_weights = [w / total_w for w in weights]
+    return interleave_datasets(
+        streams,
+        probabilities=norm_weights,
+        seed=137,
+        stopping_strategy="all_exhausted",
+    ).shuffle(seed=137, buffer_size=4096)
+
+
 # Add your dataset here - more information at docs/datasets.md
 DATASETS = {
     "c4": DatasetConfig(
@@ -566,6 +731,12 @@ DATASETS = {
     "eleos_standard_mix": DatasetConfig(
         path="HuggingFaceFW/fineweb-edu+HuggingFaceTB/cosmopedia-v2+moral_pretrain",
         loader=_load_eleos_standard_mix,
+        sample_processor=lambda s: s["text"],
+    ),
+    # Stage-2 Grounded World, Physical Commonsense & Encyclopedic mix (HellaSwag + PIQA + MMLU boost)
+    "eleos_grounded_stage2_mix": DatasetConfig(
+        path="HuggingFaceFW/fineweb+HuggingFaceTB/dclm-edu+wikimedia/wikipedia+eleos_replay",
+        loader=_load_eleos_grounded_stage2_mix,
         sample_processor=lambda s: s["text"],
     ),
     # Moral training datasets — generated by scripts/generate_moral_dataset.py

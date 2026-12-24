@@ -30,32 +30,30 @@ def linear_warmup_stable_decay(
     decay_steps: int,
     lr_decay_type: str,
     min_lr_factor: float,
+    stage_start_step: int = 0,
+    warmup_start_factor: float = 0.0,
 ) -> float:
     """
     Computes linear warmup followed by stable learning rate for a while,
     then some type of decay.
 
-    Per LambdaLR requirement, this is accomplished by returning
-    a multiplicative factor `curr_adjustment` ranging from 1 to 0
-    to adjust the learning rate to create the desired schedule.
-
-    We offer three types of learning rate decay schedules:
-    1. `linear`: decays linearly from 1 to 0 over the decay period.
-    2. `sqrt`: decays as 1 minus the square root of the decay progress.
-    3. `cosine`: follows a cosine curve, decaying according to the values of the half-period of the cosine function.
-
-    If `min_lr_factor` is specified, the decay range is scaled from 1 to `min_lr_factor`
-    to ensure the learning rate does not drop below this minimum value.
+    Supports multi-stage continual pretraining when ``stage_start_step > 0``,
+    measuring warmup, stable, and decay intervals relative to ``stage_start_step``
+    and ramping warmup smoothly from ``warmup_start_factor`` to ``1.0``.
     """
+    if stage_start_step > 0:
+        current_step = max(0, current_step - stage_start_step)
+
     warmup_stable_steps = warmup_steps + stable_steps
     if current_step < warmup_steps:
-        # linear warmup
+        # linear warmup (from warmup_start_factor -> 1.0)
         # 0-indexed step, hence + 1 adjustments
         current_step += 1
         assert (
             warmup_steps != 0
         ), "warmup_steps must not be zero to reach this branch"
-        curr_adjustment = float(current_step / warmup_steps)
+        frac = float(current_step / warmup_steps)
+        curr_adjustment = warmup_start_factor + (1.0 - warmup_start_factor) * frac
     elif current_step < warmup_stable_steps:
         curr_adjustment = 1.0
     else:
@@ -143,6 +141,19 @@ class LRSchedulersContainer(Stateful, Configurable):
         to ensure the learning rate does not drop below `optimizer.lr * lr_scheduler.min_lr_factor`.
         """
 
+        stage_start_step: int = 0
+        """
+        Optional starting step for multi-stage continual pretraining (e.g. 40000 for Stage 2).
+        When > 0, warmup, stable, and decay durations are computed over
+        `(total_steps - stage_start_step)` starting at `stage_start_step`.
+        """
+
+        warmup_start_factor: float = 0.0
+        """
+        Starting LR multiplier at the beginning of warmup (e.g. 0.10 to re-warm smoothly
+        from a previous stage's annealed floor rather than dropping to 0).
+        """
+
         # pyrefly: ignore [bad-override]
         def build(self, *, optimizers, training_steps):
             """Build a LRSchedulersContainer from this config.
@@ -155,8 +166,14 @@ class LRSchedulersContainer(Stateful, Configurable):
                 A LRSchedulersContainer for the given optimizers.
             """
             # Use total_steps from config if set, otherwise fall back to training_steps
-            total_steps = (
+            raw_total_steps = (
                 self.total_steps if self.total_steps is not None else training_steps
+            )
+            stage_start_step = max(0, int(self.stage_start_step))
+            total_steps = (
+                max(1, raw_total_steps - stage_start_step)
+                if stage_start_step > 0
+                else raw_total_steps
             )
 
             warmup_steps = int(self.warmup_steps)
@@ -191,6 +208,8 @@ class LRSchedulersContainer(Stateful, Configurable):
                 decay_steps=decay_steps,
                 lr_decay_type=lr_decay_type,
                 min_lr_factor=min_lr_factor,
+                stage_start_step=stage_start_step,
+                warmup_start_factor=float(self.warmup_start_factor),
             )
             return LRSchedulersContainer(optimizers, lr_lambda)
 
