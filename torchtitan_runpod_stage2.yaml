@@ -1,0 +1,33 @@
+name: eleos-small-stage2
+
+resources:
+  cloud: runpod
+  # Strongly prefer H100 80GB (SM90 unlocks native torch._grouped_mm across all 22 MoE layers -> ~3x faster than A100,
+  # completing all +2.10B Stage-2 tokens in ~11-13h for ~$30-$38, well inside a $50 credit budget).
+  any_of:
+    - accelerators: H100-SXM:1
+    - accelerators: H100:1
+    - accelerators: A100-80GB:1
+  use_spot: false
+  disk_size: 150
+
+workdir: .
+
+# NOTE: No slow 5 GB `file_mounts` upload! Stage-2 pulls `amundson-labs/Eleos-Small-v1`
+# (792 MB safetensors) directly from HuggingFace Hub over RunPod's 10 Gbps link in ~3 seconds!
+envs:
+  HF_REPO_ID: "amundson-labs/Eleos-Small-v1"
+  STAGE2_STEPS: "8000"
+  HF_TOKEN: ""
+
+setup: |
+  set -e
+  echo "Setting up TorchTitan + Eleos Stage-2 dependencies on RunPod..."
+  python3 -m pip install --upgrade pip
+  python3 -m pip install "tokenizers>=0.20.0,<0.24.0"
+  python3 -m pip install -r requirements.txt
+
+run: |
+  set -e
+  chmod +x ./scripts/run_runpod_stage2.sh
+  OUTPUT_FOLDER=./outputs/checkpoint_stage2 ./scripts/run_runpod_stage2.sh

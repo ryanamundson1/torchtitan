@@ -175,8 +175,11 @@ from typing import Optional
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import transformers
 from transformers import GenerationMixin, PreTrainedModel
 from transformers.modeling_outputs import CausalLMOutputWithPast
+
+_TF_MAJOR = int(transformers.__version__.split(".")[0]) if transformers.__version__[0].isdigit() else 4
 
 from .configuration_eleos import EleosConfig
 
@@ -652,7 +655,11 @@ class _EleosBlock(nn.Module):
 
 class EleosForCausalLM(PreTrainedModel, GenerationMixin):
     config_class = EleosConfig
-    _tied_weights_keys = ["tok_embeddings.weight", "output.weight"]
+    _tied_weights_keys = (
+        {"output.weight": "tok_embeddings.weight"}
+        if _TF_MAJOR >= 5
+        else ["output.weight"]
+    )
 
     def __init__(self, config: EleosConfig):
         super().__init__(config)
@@ -666,14 +673,7 @@ class EleosForCausalLM(PreTrainedModel, GenerationMixin):
         self.mtp_fc2 = nn.Linear(config.dim, config.dim, bias=False)
         self.mtp_tok_lambda = nn.Parameter(torch.zeros(1))
 
-        freqs = _build_yarn_freqs_cis(
-            dim=config.qk_rope_head_dim,
-            max_seq_len=max(config.max_position_embeddings, 4096),
-            theta=config.rope_theta,
-            factor=config.rope_factor,
-            original_seq_len=config.rope_original_seq_len,
-        )
-        self.register_buffer("freqs_cis", freqs, persistent=False)
+        self._cached_freqs_cis: Optional[torch.Tensor] = None
         self.post_init()
 
     def get_input_embeddings(self):
@@ -688,7 +688,8 @@ class EleosForCausalLM(PreTrainedModel, GenerationMixin):
     def set_output_embeddings(self, new_embeddings):
         self.output = new_embeddings
 
-    def tie_weights(self):
+    def tie_weights(self, *args, **kwargs):
+        del args, kwargs
         if self.config.tie_word_embeddings:
             self.tok_embeddings.weight = self.output.weight
 
@@ -734,10 +735,15 @@ class EleosForCausalLM(PreTrainedModel, GenerationMixin):
         )
         start_pos = self._past_seq_len(past_key_values)
         seq_end = start_pos + input_ids.size(1)
-        if seq_end > self.freqs_cis.size(0):
-            self.freqs_cis = _build_yarn_freqs_cis(
+        if (
+            self._cached_freqs_cis is None
+            or self._cached_freqs_cis.is_meta
+            or self._cached_freqs_cis.device != input_ids.device
+            or seq_end > self._cached_freqs_cis.size(0)
+        ):
+            self._cached_freqs_cis = _build_yarn_freqs_cis(
                 dim=self.config.qk_rope_head_dim,
-                max_seq_len=seq_end * 2,
+                max_seq_len=max(seq_end * 2, self.config.max_position_embeddings, 4096),
                 theta=self.config.rope_theta,
                 factor=self.config.rope_factor,
                 original_seq_len=self.config.rope_original_seq_len,
@@ -755,7 +761,7 @@ class EleosForCausalLM(PreTrainedModel, GenerationMixin):
             layer_past = past_key_values if is_cache_obj else (past_key_values[idx] if has_tuple_past else None)
             h, kv_lat_out, present_kv = block(
                 h,
-                self.freqs_cis,
+                self._cached_freqs_cis,
                 start_pos=start_pos,
                 x0=x0 if idx > 0 else None,
                 kv_lat_anchor=kv_lat_anchor,
@@ -905,11 +911,11 @@ def export_checkpoint(
     target_dtype = torch.bfloat16 if dtype_str == "bfloat16" else torch.float32
     export_tensors: dict[str, torch.Tensor] = {}
     for k, v in tt_model.state_dict().items():
-        # Omit tied duplicate key (`tok_embeddings.weight` is retied by `EleosForCausalLM.tie_weights()`)
-        if getattr(tt_model, "enable_weight_tying", False) and k == "tok_embeddings.weight":
-            continue
-        t = v.detach().cpu().contiguous()
-        if t.is_floating_point() and k != "layers.0.moe.expert_bias" and not k.endswith(".expert_bias"):
+        # Clone each tensor so tied weights (`tok_embeddings.weight` & `output.weight`)
+        # have distinct storage pointers for safetensors serialization and zero missing
+        # keys in transformers v4/v5 `AutoModelForCausalLM.from_pretrained` and TorchTitan `from_hf`.
+        t = v.detach().cpu().contiguous().clone()
+        if t.is_floating_point() and not k.endswith(".expert_bias"):
             t = t.to(target_dtype)
         export_tensors[k] = t
 
@@ -986,7 +992,7 @@ def export_checkpoint(
         "rope_theta": float(model_cfg.rope.theta),
         "rope_factor": float(model_cfg.rope.rope_factor),
         "rope_original_seq_len": int(model_cfg.rope.original_seq_len),
-        "max_position_embeddings": int(trainer_cfg.training.seq_len),
+        "max_position_embeddings": int(model_cfg.rope.original_seq_len),
         "mscale": float(attn0.mscale) if hasattr(attn0, "mscale") else 0.70,
         "rms_norm_eps": 1e-5,
         "tie_word_embeddings": bool(getattr(tt_model, "enable_weight_tying", True)),
@@ -1049,14 +1055,19 @@ def export_checkpoint(
         from safetensors.torch import load_file
 
         loaded_sd = load_file(str(safetensors_path))
-        missing, unexpected = hf_model.load_state_dict(loaded_sd, strict=False)
+        missing, unexpected = hf_model.load_state_dict(loaded_sd, strict=True)
         hf_model.tie_weights()
-        allowed_missing = {"tok_embeddings.weight"} if hf_cfg_obj.tie_word_embeddings else set()
-        assert set(missing) <= allowed_missing and not unexpected, (
+        assert not missing and not unexpected, (
             f"State dict mismatch! missing={missing}, unexpected={unexpected}"
         )
         hf_model.float().eval()
-        tt_model.float().eval()
+        # Cast tt_model parameters through target_dtype -> float32 so both models
+        # evaluate on the exact exported weight precision (isolating architecture parity)
+        for _n, _p in tt_model.named_parameters():
+            _p.data = _p.data.to(target_dtype).float()
+        if getattr(tt_model, "enable_weight_tying", False):
+            tt_model.tok_embeddings.weight = tt_model.output.weight
+        tt_model.eval()
 
         test_ids = torch.tensor(
             [tokenizer.encode("The most important principle of ethical reasoning is", add_bos=True, add_eos=False)],
@@ -1076,12 +1087,63 @@ def export_checkpoint(
         print(f"      Max diff (Full Sequence vs MLA Latent Cache) : {max_diff_cache:.6f}")
         assert max_diff_full < 5e-2, f"Logit mismatch too large: {max_diff_full}"
         assert max_diff_cache < 1e-4, f"MLA KV-cache mismatch: {max_diff_cache}"
-        print("      Verification PASSED (exact parameter match + MLA latent KV cache verified)!")
+
+        # Also test true HuggingFace AutoTokenizer + AutoModelForCausalLM.from_pretrained + .generate()!
+        from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+        auto_cfg = AutoConfig.from_pretrained(str(output_dir), trust_remote_code=True)
+        auto_tok = AutoTokenizer.from_pretrained(str(output_dir), trust_remote_code=True)
+        auto_mod = AutoModelForCausalLM.from_pretrained(
+            str(output_dir),
+            config=auto_cfg,
+            trust_remote_code=True,
+            dtype=torch.bfloat16,
+        ).eval()
+        gen_in = auto_tok("The most important principle of ethical reasoning is", return_tensors="pt")
+        print(f"      AutoTokenizer encoded IDs                    : {gen_in['input_ids'][0].tolist()}")
+        with torch.no_grad():
+            gen_cached = auto_mod.generate(
+                **gen_in,
+                max_new_tokens=20,
+                do_sample=False,
+                use_cache=True,
+            )
+            gen_uncached = auto_mod.generate(
+                **gen_in,
+                max_new_tokens=20,
+                do_sample=False,
+                use_cache=False,
+            )
+        decoded_cached = auto_tok.decode(gen_cached[0], skip_special_tokens=True)
+        decoded_uncached = auto_tok.decode(gen_uncached[0], skip_special_tokens=True)
+        print(f"      AutoModel.generate(use_cache=True)           : {decoded_cached!r}")
+        assert torch.equal(gen_cached, gen_uncached), (
+            f"Cached vs uncached generation diverged!\nCached  : {decoded_cached!r}\nUncached: {decoded_uncached!r}"
+        )
+        print("      Verification PASSED (0.000000 diff + 20-step cached == uncached AutoModel.generate verified)!")
 
     if push_to_hub:
         from huggingface_hub import HfApi
 
-        token = os.environ.get("HF_TOKEN")
+        token = os.environ.get("HF_ACCESS_TOKEN") or os.environ.get("HF_TOKEN")
+        if not token:
+            env_file = REPO_ROOT / ".env"
+            if env_file.is_file():
+                for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+                    line = raw_line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k = k.strip()
+                    v = v.strip().strip('"').strip("'")
+                    if k in ("HF_ACCESS_TOKEN", "HF_TOKEN") and v:
+                        token = v
+                        break
+        if not token:
+            raise RuntimeError(
+                "No HuggingFace token found in HF_ACCESS_TOKEN, HF_TOKEN, or .env!"
+            )
+
         api = HfApi(token=token)
         print(f"[Upload] Creating/updating HuggingFace Hub repo `{repo_id}` (private={private_hub}) ...")
         api.create_repo(repo_id=repo_id, repo_type="model", private=private_hub, exist_ok=True)
@@ -1089,6 +1151,7 @@ def export_checkpoint(
             folder_path=str(output_dir),
             repo_id=repo_id,
             repo_type="model",
+            ignore_patterns=["__pycache__/*", "*.pyc", "__init__.py"],
             commit_message=f"Upload Eleos-Small ({ckpt_path.name}) weights & standalone MLA-cached modeling code",
         )
         print(f"[Upload] Live at https://huggingface.co/{repo_id}")

@@ -19,12 +19,20 @@ class EleosStateDictAdapter(StateDictAdapter):
     """
 
     def __init__(self, model_config: EleosModel.Config, hf_assets_path: str | None):
+        self.model_config = model_config
         super().__init__(model_config, hf_assets_path)
 
     def to_hf(self, state_dict: dict[str, Any]) -> dict[str, Any]:
-        """Convert from native model state dict to HuggingFace format."""
-        return state_dict
+        """Convert from native model state dict to HuggingFace safetensors format."""
+        return dict(state_dict)
 
     def from_hf(self, hf_state_dict: dict[str, Any]) -> dict[str, Any]:
-        """Obtain native model state dict from HuggingFace format."""
-        return hf_state_dict
+        """Obtain native model state dict from HuggingFace safetensors format."""
+        native_sd = dict(hf_state_dict)
+        if (
+            getattr(self.model_config, "enable_weight_tying", False)
+            and "output.weight" in native_sd
+            and "tok_embeddings.weight" not in native_sd
+        ):
+            native_sd["tok_embeddings.weight"] = native_sd["output.weight"]
+        return native_sd

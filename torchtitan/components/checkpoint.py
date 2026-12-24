@@ -648,6 +648,7 @@ class CheckpointManager(Configurable):
             assert (
                 self.sd_adapter is not None
             ), "trying to load checkpoint in HF safetensors format, but sd_adapter is not provided."
+            no_dist = not dist.is_initialized() or dist.get_world_size() == 1
             hf_state_dict = self.sd_adapter.to_hf(state_dict)
             hf_storage_reader = self.sd_adapter.get_hf_storage_reader(
                 checkpoint_id, from_quantized
@@ -656,6 +657,8 @@ class CheckpointManager(Configurable):
             dcp.load(
                 hf_state_dict,
                 storage_reader=hf_storage_reader,
+                no_dist=no_dist,
+                planner=DefaultLoadPlanner(allow_partial_load=True),
             )
 
             state_dict = self.sd_adapter.from_hf(hf_state_dict)
