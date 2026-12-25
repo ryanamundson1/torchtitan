@@ -42,6 +42,7 @@ OUTPUT_FOLDER="${OUTPUT_FOLDER:-/workspace/outputs/checkpoint_stage2}"
 
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export TRITON_DEFAULT_FP_FUSION=1
+export HF_HUB_DISABLE_XET=1
 
 echo "[Eleos Stage-2] Verifying Python environment & pinned dependencies..."
 # Determine the exact python binary used by torchrun so packages land in the right site-packages

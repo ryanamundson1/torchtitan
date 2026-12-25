@@ -1,6 +1,39 @@
-sour<div align="center">
+<div align="center">
 
-# torchtitan
+# Eleos (`torchtitan`)
+
+#### Biologically & Variationally Grounded Dual-Hemisphere MLA + Active Inference MoE Language Models
+
+[![Hugging Face Weights](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-amundson--labs%2FEleos--Small--v1-ffd21e.svg)](https://huggingface.co/amundson-labs/Eleos-Small-v1)
+[![Eleos License](https://img.shields.io/badge/Eleos_Weights_%26_Model-Apache_2.0-blue.svg)](./torchtitan/models/eleos/LICENSE)
+[![TorchTitan Base](https://img.shields.io/badge/TorchTitan_Platform-BSD_3--Clause-lightgrey.svg)](./LICENSE)
+
+</div>
+
+## Featured Architecture: Eleos (*ἔλεος*)
+
+This repository hosts **Eleos** ([`torchtitan/models/eleos/`](./torchtitan/models/eleos/README.md)), a novel Mixture-of-Experts language model architecture by **Ryan Amundson ([Amundson Labs](https://huggingface.co/amundson-labs))** built on PyTorch `torchtitan`:
+
+<p align="center">
+  <img src="./torchtitan/models/eleos/eleos_architecture.svg" alt="Eleos Architecture Diagram" width="96%"/>
+</p>
+
+- **Dual-Hemisphere Multi-Head Latent Attention (`DualHemisphereAttention`)**: Graduated analytical (*left*, `67% → 33%`) and integrative (*right*, `33% → 67%`) head schedules over a shared `320`-float compressed MLA KV cache (**`15.0 KB/token` in BF16 = `60 MB` @ 4K context**, a `6.4×–9.6×` KV-cache reduction).
+- **Topographic Corpus Callosum (`CorpusCallosum`)**: Selective thin (`r=48`, *genu/splenium*) and thick (`r=96`, *midbody*) inter-hemispheric bridges (`0.91%` params) implementing asymmetric excitatory transfer and **Interhemispheric Inhibition (IHI)**.
+- **Active Inference `MoralGovernor`**: Karl Friston Free-Energy-Principle homeostatic controller (`2.88%` params) inferring variational normative beliefs $q(z \mid x, \delta)$ from inter-hemispheric epistemic disagreement $\delta$ against a learned homeostatic prior $p^*(z)$, optimizing a non-wireheading Variational Free Energy ($\text{VFE} \ge 0$) objective.
+- **Fine-Grained Shared-Expert MoE**: `Eleos-Small-v1` activates **`259.7M` of `415.4M` parameters (`62.5%`)** per token (`2` dense + `22` MoE layers, `1` shared + `top-2 of 8` routed SwiGLU experts).
+- **Quick Links:**
+  - **Architecture Deep Dive & Configs:** [`torchtitan/models/eleos/README.md`](./torchtitan/models/eleos/README.md)
+  - **Pretrained Weights (`transformers` compatible):** [`amundson-labs/Eleos-Small-v1`](https://huggingface.co/amundson-labs/Eleos-Small-v1)
+  - **Hugging Face Exporter:** [`scripts/export_eleos_to_hf.py`](./scripts/export_eleos_to_hf.py)
+  - **SLM & Inference Efficiency Benchmark Suite:** [`notebooks/eleos_kaggle_benchmark.ipynb`](./notebooks/eleos_kaggle_benchmark.ipynb)
+  - **Verified Paper References & BibTeX:** [`docs/eleos_paper_references.md`](./docs/eleos_paper_references.md) & [`docs/eleos_references.bib`](./docs/eleos_references.bib)
+
+---
+
+<div align="center">
+
+## Upstream Platform: PyTorch `torchtitan`
 
 #### A PyTorch native platform for training generative AI models
 

@@ -1,0 +1,16 @@
+Eleos Architecture & Model Weights (Eleos-Small-v1)
+Copyright 2026 Ryan Amundson / Amundson Labs
+
+This product includes the Eleos Dual-Hemisphere Multi-Head Latent Attention (MLA),
+Topographic Corpus Callosum, and Active Inference MoralGovernor architecture and
+trained model weights developed by Ryan Amundson (Amundson Labs):
+  - Hugging Face Organization: https://huggingface.co/amundson-labs
+  - Source Code Repository   : https://github.com/ryanamundson1/torchtitan
+
+Pursuant to Section 4(d) of the Apache License, Version 2.0, any redistribution or
+derivative work incorporating Eleos model weights, fine-tunes, or architectural
+components must retain this attribution notice in a NOTICE file, documentation, or
+model card.
+
+Eleos training infrastructure builds upon PyTorch TorchTitan
+(Copyright (c) Meta Platforms, Inc. and affiliates, licensed under the BSD 3-Clause License).

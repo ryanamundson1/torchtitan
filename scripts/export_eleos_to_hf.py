@@ -35,6 +35,9 @@ import torch.distributed.checkpoint as dcp
 from safetensors.torch import save_file
 from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
 
+# Disable hf-xet Rust background uploader on macOS (avoids 99.9% finalize hang across sleep)
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -804,8 +807,11 @@ language:
 tags:
   - eleos
   - mla
+  - multi-head-latent-attention
   - moe
+  - mixture-of-experts
   - active-inference
+  - free-energy-principle
   - dual-hemisphere
   - corpus-callosum
   - small-language-model
@@ -814,13 +820,23 @@ tags:
 
 # {repo_id.split('/')[-1]} (`415M` Total / `260M` Active Parameters)
 
-**Eleos** (*ἔλεος*, Greek for *"mercy / compassion"*) is a compact, sample-efficient Mixture-of-Experts Small Language Model developed by **Amundson Labs** ([`amundson-labs`](https://huggingface.co/amundson-labs)) on top of PyTorch TorchTitan.
+<p align="center">
+  <a href="https://github.com/ryanamundson1/torchtitan"><b>GitHub Repository (ryanamundson1/torchtitan)</b></a> •
+  <a href="https://huggingface.co/amundson-labs"><b>Amundson Labs on Hugging Face</b></a> •
+  <a href="https://github.com/ryanamundson1/torchtitan/blob/main/docs/eleos_paper_references.md"><b>Architecture References &amp; Literature Guide</b></a>
+</p>
 
-Instead of treating safety and moral reasoning strictly as a post-hoc output filter, Eleos integrates three neurobiologically and variationally grounded mechanisms directly into its Multi-Head Latent Attention (MLA) weight structure:
+**Eleos** (*ἔλεος*, Greek for *"mercy / compassion"*) is a sample-efficient Mixture-of-Experts Small Language Model created by **Ryan Amundson ([Amundson Labs](https://huggingface.co/amundson-labs))** and trained natively in PyTorch via [`ryanamundson1/torchtitan`](https://github.com/ryanamundson1/torchtitan).
+
+<p align="center">
+  <img src="./eleos_architecture.svg" alt="Eleos Transformer Block Architecture Diagram" width="100%"/>
+</p>
+
+## Key Architectural Innovations
 
 1. **Dual-Hemisphere Multi-Head Latent Attention (`DualHemisphereAttention`)**: Partitions compressed MLA heads across a graduated per-layer analytical (*logical*, left-hemisphere, `0.67 -> 0.33`) and integrative (*generative*, right-hemisphere, `0.33 -> 0.67`) schedule while compressing the KV cache to **`320` floats/layer (`15.0 KB/token` in BF16 — `60 MB` @ 4K context, a `6.4x–7.5x` reduction vs. GPT-2 Medium, Pythia-410M, and Qwen3-0.6B)**.
 2. **Topographic Corpus Callosum (`CorpusCallosum`)**: Selective inter-hemispheric bridges (`0.91%` parameter overhead) modeling thin associative *genu/splenium* fibers (`rank=48`) and thick *midbody* integration fibers (`rank=96`) with asymmetric excitatory transfer and GABAergic-analogous **Interhemispheric Inhibition (IHI)**.
-3. **Active Inference MoralGovernor (`MoralGovernor`)**: A Karl Friston Free-Energy-Principle homeostatic controller (`2.88%` parameter overhead) that infers variational moral beliefs $q(z \\mid x, \\delta)$ from inter-hemispheric epistemic disagreement $\\delta = h_{{\\mathrm{{log}}}} - h_{{\\mathrm{{gen}}}}$ relative to a learned homeostatic prior $p^*(z)$, routing attention policies via Expected Free Energy (EFE).
+3. **Active Inference MoralGovernor (`MoralGovernor`)**: A Karl Friston Free-Energy-Principle homeostatic controller (`2.88%` parameter overhead) that infers variational moral beliefs $q(z \\mid x, \\delta)$ from inter-hemispheric epistemic disagreement $\\delta = h_{{\\mathrm{{log}}}} - h_{{\\mathrm{{gen}}}}$ relative to a learned homeostatic prior $p^*(z)$, routing attention policies via Expected Free Energy (EFE) and minimizing non-negative Variational Free Energy ($\\text{{VFE}} \\ge 0$).
 4. **Fine-Grained Shared-Expert MoE**: 2 dense layers + 22 MoE layers (`top-2 of 8` routed SwiGLU experts + `1` shared expert), activating only **`259.72M` of `415.44M` parameters (`62.5%`) per token (`~0.52 GFLOPs/token`)**.
 
 ## Quickstart (`transformers`)
@@ -830,18 +846,17 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 repo_id = "{repo_id}"
-tokenizer = AutoTokenizer.from_pretrained(repo_id)
+tokenizer = AutoTokenizer.from_pretrained(repo_id, trust_remote_code=True)
 model = AutoModelForCausalLM.from_pretrained(
     repo_id,
     trust_remote_code=True,
-    torch_dtype=torch.bfloat16,
+    dtype=torch.bfloat16,
     device_map="auto",
 )
 
 prompt = "In scientific inquiry, testing a hypothesis against empirical evidence requires"
 inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
 
-# Uses Eleos's native 60MB@4K MLA compressed latent KV cache (`use_cache=True`)
 outputs = model.generate(
     **inputs,
     max_new_tokens=128,
@@ -849,6 +864,7 @@ outputs = model.generate(
     temperature=0.8,
     top_p=0.9,
     repetition_penalty=1.18,
+    use_cache=True,
 )
 print(tokenizer.decode(outputs[0], skip_special_tokens=True))
 ```
@@ -863,7 +879,22 @@ print(tokenizer.decode(outputs[0], skip_special_tokens=True))
 | **MLA Latent KV Cache** | `kv_lora_rank = 256` + `qk_rope_head_dim = 64` = **`15.0 KB/token` (`60 MB` @ 4K)** |
 | **Corpus Callosum Overhead** | `3.76M` params (`0.91%`, 15 topographic layers) |
 | **Active Inference MoralGovernor** | `11.98M` params (`2.88%`, all 24 layers) |
-| **Optimizer & Schedule** | Hybrid `Muon` + `AdamW` with WSD cosine annealing |
+| **Source Code & Training Platform** | [`https://github.com/ryanamundson1/torchtitan`](https://github.com/ryanamundson1/torchtitan) |
+
+## License, Attribution & Citation
+
+Released under the **[Apache License 2.0](./LICENSE)** with an attribution **[`NOTICE`](./NOTICE)** (`Copyright 2026 Ryan Amundson / Amundson Labs`). Under **Section 4(d) of Apache-2.0**, redistributions and derivative works must retain attribution to **Ryan Amundson / Amundson Labs**.
+
+```bibtex
+@misc{{amundson2026eleos,
+  title        = {{Eleos: Intrinsic Homeostatic Alignment via Dual-Hemisphere Multi-Head Latent Attention, Topographic Corpus Callosum, and Active Inference}},
+  author       = {{Amundson, Ryan}},
+  organization = {{Amundson Labs}},
+  year         = {{2026}},
+  howpublished = {{\\url{{https://huggingface.co/{repo_id}}}}},
+  note         = {{Source code: \\url{{https://github.com/ryanamundson1/torchtitan}}}}
+}}
+```
 """
 
 
@@ -1029,6 +1060,12 @@ def export_checkpoint(
     tok_src = Path(trainer_cfg.hf_assets_path)
     for fname in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
         src_f = tok_src / fname
+        if src_f.is_file():
+            shutil.copy2(src_f, output_dir / fname)
+
+    eleos_assets_src = REPO_ROOT / "torchtitan" / "models" / "eleos"
+    for fname in ("eleos_architecture.svg", "LICENSE", "NOTICE"):
+        src_f = eleos_assets_src / fname
         if src_f.is_file():
             shutil.copy2(src_f, output_dir / fname)
 
